@@ -39,35 +39,36 @@ typedef struct {
 typedef struct {
   uint8_t *out;
   size_t   at;
-  uint32_t bits;    /* bits not yet written, lowest first */
-  int      count;   /* how many */
+  uint64_t bits;    /* bits not yet written, lowest first */
+  int      count;   /* how many: fewer than 32 between two calls */
 } bit_writer;
 
-static void put_bits(bit_writer *w, uint32_t value, int count) {
-  w->bits |= value << w->count;
+/* Add the lowest `count` bits of `value`, at most 32 of them. Four bytes go
+ * out at a time, lowest first; flush_bits() writes what is left. */
+static inline void put_bits(bit_writer *w, uint32_t value, int count) {
+  w->bits |= (uint64_t)value << w->count;
   w->count += count;
-  while (w->count >= 8) {
+  if (w->count >= 32) {
+    uint32_t v = (uint32_t)w->bits;
+    w->out[w->at]     = (uint8_t)v;
+    w->out[w->at + 1] = (uint8_t)(v >> 8);
+    w->out[w->at + 2] = (uint8_t)(v >> 16);
+    w->out[w->at + 3] = (uint8_t)(v >> 24);
+    w->at += 4;
+    w->bits >>= 32;
+    w->count -= 32;
+  }
+}
+
+/* Write the remaining bits, with zeros up to the next whole byte. */
+static void flush_bits(bit_writer *w) {
+  while (w->count > 0) {
     w->out[w->at++] = (uint8_t)w->bits;
     w->bits >>= 8;
     w->count -= 8;
   }
-}
-
-/* A Huffman code goes out with its highest bit first. */
-static void put_code(bit_writer *w, uint32_t code, int count) {
-  uint32_t reversed = 0;
-  for (int i = 0; i < count; i++) {
-    reversed = (reversed << 1) | ((code >> i) & 1u);
-  }
-  put_bits(w, reversed, count);
-}
-
-/* The fixed code of a literal/length symbol, 0..287 (RFC 1951, 3.2.6). */
-static void put_symbol(bit_writer *w, uint32_t symbol) {
-  if (symbol < 144)      put_code(w, 0x30 + symbol, 8);
-  else if (symbol < 256) put_code(w, 0x190 + (symbol - 144), 9);
-  else if (symbol < 280) put_code(w, symbol - 256, 7);
-  else                   put_code(w, 0xC0 + (symbol - 280), 8);
+  w->bits = 0;
+  w->count = 0;
 }
 
 static const uint16_t length_base[29] = {
@@ -87,14 +88,76 @@ static const uint8_t dist_extra[30] = {
   7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
-static void put_match(bit_writer *w, uint32_t length, uint32_t distance) {
-  int l = 28, d = 29;
-  while (length_base[l] > length) l--;
-  while (dist_base[d] > distance) d--;
-  put_symbol(w, 257 + (uint32_t)l);
-  if (length_extra[l]) put_bits(w, length - length_base[l], length_extra[l]);
-  put_code(w, (uint32_t)d, 5);
-  if (dist_extra[d]) put_bits(w, distance - dist_base[d], dist_extra[d]);
+/* What goes out for each literal, length and distance, worked out once: the
+ * bits in the order they are written, and how many there are. A Huffman code
+ * goes out with its highest bit first, so it is kept reversed; the extra
+ * bits of a length or a distance follow their code. */
+typedef struct {
+  uint16_t literal[257];        /* a literal byte, and 256: the end of the block */
+  uint8_t  literal_bits[257];
+  uint16_t length[MAX_MATCH + 1];   /* a match's length: its code and extra bits */
+  uint8_t  length_bits[MAX_MATCH + 1];
+  uint8_t  dist_code_near[512]; /* the code of distance d: [d - 1] below 513, */
+  uint8_t  dist_code_far[256];  /* [(d - 1) >> 7] above */
+  uint8_t  dist_code_rev[30];   /* the 5-bit code, reversed */
+  int      ready;
+} code_tables;
+
+static code_tables codes;
+
+static uint32_t reverse_bits(uint32_t code, int count) {
+  uint32_t reversed = 0;
+  for (int i = 0; i < count; i++) {
+    reversed = (reversed << 1) | ((code >> i) & 1u);
+  }
+  return reversed;
+}
+
+/* The fixed code of a literal/length symbol, 0..287 (RFC 1951, 3.2.6),
+ * reversed, and its length. */
+static uint32_t fixed_code(uint32_t symbol, int *count) {
+  if (symbol < 144)      { *count = 8; return reverse_bits(0x30 + symbol, 8); }
+  else if (symbol < 256) { *count = 9; return reverse_bits(0x190 + (symbol - 144), 9); }
+  else if (symbol < 280) { *count = 7; return reverse_bits(symbol - 256, 7); }
+  else                   { *count = 8; return reverse_bits(0xC0 + (symbol - 280), 8); }
+}
+
+/* Fill `codes`. Every call writes the same values, so two threads that both
+ * find it not ready do no harm. */
+static void make_code_tables(void) {
+  int count;
+  for (uint32_t symbol = 0; symbol <= 256; symbol++) {
+    codes.literal[symbol] = (uint16_t)fixed_code(symbol, &count);
+    codes.literal_bits[symbol] = (uint8_t)count;
+  }
+  for (uint32_t length = MIN_MATCH; length <= MAX_MATCH; length++) {
+    int l = 28;
+    uint32_t code;
+    while (length_base[l] > length) l--;
+    code = fixed_code(257 + (uint32_t)l, &count);
+    codes.length[length] = (uint16_t)(code | ((length - length_base[l]) << count));
+    codes.length_bits[length] = (uint8_t)(count + length_extra[l]);
+  }
+  for (uint32_t distance = 1; distance <= WINDOW_SIZE; distance++) {
+    int d = 29;
+    while (dist_base[d] > distance) d--;
+    /* Above 512, a code covers a multiple of 128 distances. */
+    if (distance <= 512) codes.dist_code_near[distance - 1] = (uint8_t)d;
+    else                 codes.dist_code_far[(distance - 1) >> 7] = (uint8_t)d;
+  }
+  for (uint32_t d = 0; d < 30; d++) codes.dist_code_rev[d] = (uint8_t)reverse_bits(d, 5);
+  codes.ready = 1;
+}
+
+static inline void put_literal(bit_writer *w, uint32_t symbol) {
+  put_bits(w, codes.literal[symbol], codes.literal_bits[symbol]);
+}
+
+static inline void put_match(bit_writer *w, uint32_t length, uint32_t distance) {
+  uint32_t d = distance <= 512 ? codes.dist_code_near[distance - 1]
+                               : codes.dist_code_far[(distance - 1) >> 7];
+  put_bits(w, codes.length[length], codes.length_bits[length]);
+  put_bits(w, codes.dist_code_rev[d] | ((distance - dist_base[d]) << 5), 5 + dist_extra[d]);
 }
 
 static uint32_t hash3(const uint8_t *p) {
@@ -106,6 +169,25 @@ static void remember(match_tables *t, const uint8_t *data, uint32_t pos) {
   uint32_t h = hash3(data + pos);
   t->prev[pos & (WINDOW_SIZE - 1)] = t->head[h];
   t->head[h] = pos + 1;
+}
+
+/* How many bytes at `a` and at `b` are the same, up to `limit`. */
+static inline uint32_t match_length(const uint8_t *a, const uint8_t *b, uint32_t limit) {
+  uint32_t n = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  /* Eight bytes at a time: the lowest bit that differs is in the first byte
+   * that differs. The result is the same as the loop's below. */
+  while (n + 8 <= limit) {
+    uint64_t x, y;
+    memcpy(&x, a + n, 8);
+    memcpy(&y, b + n, 8);
+    if (x != y) return n + (uint32_t)(__builtin_ctzll(x ^ y) >> 3);
+    n += 8;
+  }
+#endif
+  while (n < limit && a[n] == b[n]) n++;
+  return n;
 }
 
 /* The bytes of a zlib stream that holds `len` bytes in stored blocks: the
@@ -124,6 +206,7 @@ static size_t zlib_compress(const uint8_t *data, uint32_t len, match_tables *t, 
   uint32_t s1 = 1, s2 = 0;
   uint32_t pos = 0;
 
+  if (!codes.ready) make_code_tables();
   memset(t->head, 0, sizeof(t->head));
 
   w.out[w.at++] = 0x78;   /* deflate, 32K window */
@@ -140,12 +223,11 @@ static size_t zlib_compress(const uint8_t *data, uint32_t len, match_tables *t, 
       for (int chain = 0; cand != 0 && chain < MAX_CHAIN; chain++) {
         uint32_t at = cand - 1;
         uint32_t dist = pos - at;
-        uint32_t n = 0;
         if (dist > WINDOW_SIZE) break;
         /* Only a longer match counts, and one must agree at best_len, so
          * that byte is looked at first: most candidates end there. */
         if (data[at + best_len] == data[pos + best_len]) {
-          while (n < limit && data[at + n] == data[pos + n]) n++;
+          uint32_t n = match_length(data + at, data + pos, limit);
           if (n > best_len) {
             best_len = n;
             best_dist = dist;
@@ -166,13 +248,13 @@ static size_t zlib_compress(const uint8_t *data, uint32_t len, match_tables *t, 
       pos += best_len;
     }
     else {
-      put_symbol(&w, data[pos]);
+      put_literal(&w, data[pos]);
       if (len - pos >= MIN_MATCH) remember(t, data, pos);
       pos++;
     }
   }
-  put_symbol(&w, 256);                    /* end of block */
-  if (w.count > 0) put_bits(&w, 0, 8 - w.count);
+  put_literal(&w, 256);                   /* end of block */
+  flush_bits(&w);
 
   if (w.at + 4 > stored_size(len)) {
     /* The bytes as they are. Block type 0: a last-block flag, the length and
