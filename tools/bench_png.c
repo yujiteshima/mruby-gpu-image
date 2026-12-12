@@ -15,7 +15,7 @@
  *   -DPNG_FILTER=0       this filter for every image (0 None, 1 Sub, 2 Up,
  *                        4 Paeth) in place of the one a sample chooses
  *
- * README.md, "Design", has what these give on a Raspberry Pi 5.
+ * README.md, "Design", has what these give.
  */
 #define _POSIX_C_SOURCE 199309L
 #define PNG_ENCODER_ONLY
@@ -85,8 +85,8 @@ int main(int argc, char **argv) {
   /* The encoder does not say which filter it chose, so ask again. */
   printf("%s: median %.3f ms, min %.3f ms, %zu bytes, filter %s\n", argv[1],
          times[runs / 2], times[0], len,
-         filters[choose_filter(pixels, height, row_bytes, channels, (match_tables *)work,
-                               work + sizeof(match_tables), out + 41)]);
+         filters[choose_filter(pixels, height, row_bytes, channels, (encoder_tables *)work,
+                               work + sizeof(encoder_tables), out + 41)]);
 
   if (argc > 6) {
     /* Encode again: finding the filter's name wrote over the file. */

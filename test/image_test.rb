@@ -112,10 +112,10 @@ RINGS = []
 WAVE = []
 120.times { |y| 160.times { |x| WAVE.push((x * 37 + y * 2) & 255) } }
 
-# 128x128 values 0..255 in rings around the middle, for viridis: a picture as
+# 160x160 values 0..255 in rings around the middle, for viridis: a picture as
 # a colormap makes them, of few colours that come again far away.
 VIRIDIS_RINGS = []
-128.times { |y| 128.times { |x| VIRIDIS_RINGS.push(((((x - 64) * (x - 64) + (y - 64) * (y - 64)) >> 4) & 255).to_f) } }
+160.times { |y| 160.times { |x| VIRIDIS_RINGS.push(((((x - 80) * (x - 80) + (y - 80) * (y - 80)) >> 5) & 255).to_f) } }
 
 references = {
   "gray16"  => uint8([16, 16], GRAY16),
@@ -129,7 +129,7 @@ references = {
                                         vmin: -0.5, vmax: 255.5),
   "rings"   => uint8([200, 200], RINGS),
   "wave"    => uint8([120, 160], WAVE),
-  "viridis_rings" => GPU::Image.colormap(sfloat([128, 128], VIRIDIS_RINGS), :viridis,
+  "viridis_rings" => GPU::Image.colormap(sfloat([160, 160], VIRIDIS_RINGS), :viridis,
                                          vmin: -0.5, vmax: 255.5),
 }
 
@@ -159,6 +159,39 @@ else
                [0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82], png.bytes[-12, 12])
   assert_true("the flat image compresses to under 2% of its pixels",
               GPU::Image.encode_png(references["flat"]).size < 512 * 64 / 50)
+  # ---- encode_png: pictures whose filter a sample of the rows could get wrong ----
+  # Each must stay near the size that the encoder before gave it, which tried
+  # five filters for every row (image 6539cbe). A filter taken from one band
+  # of rows made the first of these 100 times larger.
+  def rgb_rows(height, width)
+    rows = []
+    height.times do |y|
+      row = []
+      width.times { |x| row.concat(yield(x, y)) }
+      rows.push(row)
+    end
+    GPU::UInt8.cast(rows).reshape(height, width, 3)
+  end
+
+  # A gradient with black rows across the middle: 1689 bytes before.
+  bar = rgb_rows(256, 256) { |x, y| y >= 112 && y < 144 ? [0, 0, 0] : [x, y, 128] }
+  bar_size = GPU::Image.encode_png(bar).size
+  assert_true("a gradient with a black bar across it is not written unfiltered",
+              bar_size <= 1689 * 11 / 10, "#{bar_size} bytes")
+  # A smooth picture with a flat bar 48 rows high: 8272 bytes before, and
+  # 461,444 with the filter None.
+  smooth = rgb_rows(480, 640) do |x, y|
+    (0...3).map { |k| (y - 240).abs < 24 ? 0 : (x * (k + 1) / 3 + y * y / 600 + k * 50) & 255 }
+  end
+  smooth_size = GPU::Image.encode_png(smooth).size
+  assert_true("a smooth picture with a flat bar stays within one and a half times its size before",
+              smooth_size <= 8272 * 3 / 2, "#{smooth_size} bytes")
+  # Every row the same ramp: 155 bytes before. The first row has no row above.
+  ramp_rows = rgb_rows(19, 118) { |x, y| (0...3).map { |k| (3 * x + 40 * k) & 255 } }
+  ramp_size = GPU::Image.encode_png(ramp_rows).size
+  assert_true("rows that are all the same ramp are written as before",
+              ramp_size <= 155 * 11 / 10, "#{ramp_size} bytes")
+
   # 57 bytes of PNG around the zlib stream, which adds 11 to 32 rows of 33 bytes.
   assert_equal("noise is stored, not made larger", 57 + 11 + 32 * 33,
                GPU::Image.encode_png(references["noise32"]).size)

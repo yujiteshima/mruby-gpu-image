@@ -125,8 +125,8 @@ def expected(use_matplotlib):
         noise.append((state >> 16) & 0xFF)
     table, source = viridis(use_matplotlib)
     ramp = b"".join(bytes(table[x]) for x in range(256)) * 16
-    rings = b"".join(bytes(table[(((x - 64) ** 2 + (y - 64) ** 2) >> 4) & 255])
-                     for y in range(128) for x in range(128))
+    rings = b"".join(bytes(table[(((x - 80) ** 2 + (y - 80) ** 2) >> 5) & 255])
+                     for y in range(160) for x in range(160))
     return {
         "gray16": (16, 16, 1, bytes(range(256))),
         "rgb16": (16, 16, 3, bytes(v for y in range(16) for x in range(16)
@@ -140,7 +140,7 @@ def expected(use_matplotlib):
                                      for y in range(200) for x in range(200))),
         "wave": (160, 120, 1, bytes((x * 37 + y * 2) & 255
                                     for y in range(120) for x in range(160))),
-        "viridis_rings": (128, 128, 3, rings),
+        "viridis_rings": (160, 160, 3, rings),
     }, source
 
 
