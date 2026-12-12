@@ -339,6 +339,119 @@ else
   assert_equal("colormap([0, 5]) has the shape [0, 5, 3]", [0, 5, 3], empty.shape)
   assert_equal("and no bytes", [], bytes(empty))
 
+  # ---- colormap: limits that the GPU finds ----
+  # Without vmin: and vmax: the GPU finds the smallest and the largest finite
+  # value and makes the table from them (shader/limits.comp,
+  # shader/limits_table.comp), and the host reads nothing. The bytes must be
+  # the ones the host's table gives for the same limits. Gray shows the entry
+  # of every value, and viridis tells NaN from the first entry.
+  same_as_host = lambda do |a|
+    lo = nil
+    hi = nil
+    a.to_a.each do |row|   # the float32 values
+      row.each do |x|
+        next unless x.finite?
+        lo = x if lo.nil? || x < lo
+        hi = x if hi.nil? || x > hi
+      end
+    end
+    lo, hi = 0.0, 1.0 if lo.nil?
+    [:gray, :viridis].all? do |name|
+      GPU::Image.colormap(a, name).to_a == GPU::Image.colormap(a, name, vmin: lo, vmax: hi).to_a
+    end
+  end
+
+  # For each pair of limits: the limits, and seven values on and next to each
+  # of the 255 boundaries between entries, where a table that is one float
+  # off shows.
+  limit_pairs = [[0.0, 1.0], [0.0, 255.0], [-1.0, 1.0], [0.1, 0.7], [-5.5, 1.0e10],
+                 [1.0, 1.0000001], [16777215.0, 16777216.0], [-3.0e38, 3.0e38],
+                 [3.0e38, 3.4e38], [1.0e-40, 3.0e-40], [-1.0e-45, 1.0e-45], [1.0e-45, 1.0],
+                 [-0.0, 2.0e-38], [-1024.0, -1023.0], [0.3, 123456.7],
+                 # Here the float64 rounding of the division decides a threshold
+                 # (tools/check_thresholds.c, `rounding`).
+                 [-11785831.0, 4608322741207040.0], [-1821692.0, 6319884925403136.0]]
+  bad = []
+  limit_pairs.each do |lo, hi|
+    values = [lo, hi]
+    (1..255).each do |e|
+      x = lo + (hi - lo) * e / 256.0
+      (-3..3).each { |k| values.push(x * (1.0 + k * 1.1920929e-07)) }
+    end
+    bad.push([lo, hi]) unless same_as_host.call(sfloat([1, values.size], values))
+  end
+  assert_equal("limits from the GPU: the host's table, on and next to every boundary", [], bad)
+
+  odd_arrays = {
+    "one value"                    => [5.0],
+    "-0 and +0 are one limit"      => [-0.0, 0.0, nan, inf],
+    "+0 and -0 are one limit"      => [0.0, -0.0, 1.0],
+    "NaN and infinity are skipped" => [nan, inf, -inf, 2.0, 4.0, 3.0],
+    "no finite value"              => [nan, inf, -inf],
+    "only NaN"                     => [nan, nan],
+    "the ends of float32"          => [-3.4028234e38, 0.0, 3.4028234e38, 1.0e38],
+    "subnormals"                   => [1.0e-45, 3.0e-45, 2.0e-45, -1.0e-45],
+  }
+  bad = odd_arrays.keys.reject { |label| same_as_host.call(sfloat([1, odd_arrays[label].size], odd_arrays[label])) }
+  assert_equal("limits from the GPU: zeros, NaN, infinity, the ends of float32", [], bad)
+  assert_equal("-0 and +0 only: every value gets the first entry, NaN too", VIRIDIS_0 * 3,
+               bytes(GPU::Image.colormap(sfloat([1, 3], [-0.0, 0.0, nan]))))
+
+  # One, two and three dispatches of the reduction (1024 elements each), with
+  # the smallest and the largest value at either end and in the middle.
+  bad = []
+  [[1, 1024], [1, 1025], [37, 41], [1025, 1024]].each do |h, w|
+    ramp = GPU::SFloat.new(h, w).seq
+    centered = ramp - (h * w / 2).to_f
+    [ramp, ramp * -1.0, centered * centered, centered * centered * -1.0].each_with_index do |a, i|
+      bad.push([h, w, i]) unless same_as_host.call(a)
+    end
+  end
+  assert_equal("limits from the GPU: 1024 to 1049600 values", [], bad)
+
+  # The buffers of the reduction and the table are kept between calls and
+  # written again by each call, with the earlier calls' dispatches waiting.
+  first  = sfloat([1, 4], [0.0, 1.0, 2.0, 4.0])
+  second = sfloat([1, 4], [10.0, 20.0, 30.0, 50.0])
+  third  = sfloat([2, 1100], (0...2200).map { |i| i.to_f })
+  GPU.sync
+  kept = [GPU::Image.colormap(first, :gray), GPU::Image.colormap(second, :gray),
+          GPU::Image.colormap(third, :gray), GPU::Image.colormap(first, :magma),
+          GPU::Image.colormap(second, :gray)]
+  assert_true("five colormaps with limits from the GPU wait, none has run",
+              GPU.pending == 3 + 3 + 4 + 3 + 3, "pending = #{GPU.pending}")
+  assert_equal("each result has its own limits and colormap",
+               [GPU::Image.colormap(first, :gray, vmin: 0, vmax: 4).to_a,
+                GPU::Image.colormap(second, :gray, vmin: 10, vmax: 50).to_a,
+                GPU::Image.colormap(third, :gray, vmin: 0, vmax: 2199).to_a,
+                GPU::Image.colormap(first, :magma, vmin: 0, vmax: 4).to_a,
+                GPU::Image.colormap(second, :gray, vmin: 10, vmax: 50).to_a],
+               kept.map { |rgb| rgb.to_a })
+
+  # With every dispatch run at once, each still reads what the one before wrote.
+  GPU.sync_mode = :eager
+  eager = GPU::Image.colormap(third, :gray)
+  GPU.sync_mode = :deferred
+  assert_true("limits from the GPU with GPU.sync_mode = :eager",
+              eager.to_a == GPU::Image.colormap(third, :gray, vmin: 0, vmax: 2199).to_a)
+
+  # Nothing is read back: the colormap goes into the batch of the dispatches
+  # that make its values. Only a limit that was given makes the host read.
+  field = GPU::SFloat.new(48, 64).seq
+  GPU::Image.colormap(field)   # the pipelines and the table exist from here
+  GPU.sync
+  prof = GPU.profile { GPU::Image.colormap(field * 2.0) }
+  assert_equal("colormap without limits: one batch, which the end of the profile runs",
+               [:profile], prof.waits.map { |w| w[:reason] })
+  assert_equal("colormap without limits: no transfer to the host", 0, prof.transfers.size)
+  assert_equal("colormap without limits: the values, the reduction, the table and the colors",
+               ["colormap_limits", "colormap_limits", "colormap_table", "colormap"],
+               prof.dispatches.map { |d| d[:label] }[1, 4])
+  assert_equal("all of them in that one batch", 5, prof.waits[0][:dispatches])
+  prof = GPU.profile { GPU::Image.colormap(field * 2.0, vmin: 0) }
+  assert_equal("colormap with one limit reads the values: two batches",
+               [:buffer, :profile], prof.waits.map { |w| w[:reason] })
+
   # ---- colormap: wrong arguments ----
   assert_raise("colormap(uint8) -> TypeError", TypeError) { GPU::Image.colormap(references["gray16"]) }
   assert_raise("colormap(Array) -> TypeError", TypeError) { GPU::Image.colormap([[1.0]]) }
