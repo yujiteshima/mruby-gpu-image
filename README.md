@@ -135,21 +135,21 @@ That is about 600 lines of C, with CRC-32 and Adler-32. zlib's dynamic Huffman c
 - Paeth is taken unless another filter is smaller by more than one part in 64, and None is tried last, because it is the one that can be many times worse on the rows the sample did not see.
 - Where the filter is Up, the first row gets Sub: it has no row above.
 
-The sample takes a quarter to a third of the encoding's time for a picture of 256×256 or more. A picture of less than 32 kB is compressed five times in all, and takes about as long as with the encoder before.
+The sample takes about a third of the encoding's time for a picture of 256×256 or more. A picture of less than 32 kB is compressed five times in all, and takes about as long as with the encoder before.
 
 A sample can miss. On 482 pictures (the 41 named in the measurements and 441 made from random formulas, 4 kB to 3 MB), the file was within 1 % of the best of the four filters for 437, within 5 % for 470, and at most 1.6 times its size (rings with a flat bar across them). Against the encoder before, which tried five filters for every row, 363 files are smaller or the same, 11 are more than 10 % larger, and none is more than 1.65 times as large: that one is a gradient 16 pixels wide and 65536 high, where the 16 positions tried are the limit, not the filter. A smooth picture with a flat bar is 1.36 times as large, because the rows where the bar begins and ends cost most and are not in the sample; the other nine are at most 1.25 times as large.
 
-**Time against size.** The time grows with the number of earlier positions tried for a match, and the file shrinks. The encoder alone (`tools/bench_png.c`), on an Apple M6:
+**Time against size.** The time grows with the number of earlier positions tried for a match, and the file shrinks. The encoder alone (`tools/bench_png.c`, the median of 201 encodings), on a Raspberry Pi 5:
 
 | Positions tried | Example 1's frame (256×256 RGB, viridis) | A photograph (640×480 RGB) |
 |---|---|---|
-| 4 | 1.3 ms, 64,549 bytes | 5.1 ms, 297,089 bytes |
-| 8 | 1.7 ms, 61,384 bytes | 7.5 ms, 282,734 bytes |
-| **16** | **2.2 ms, 59,599 bytes** | **9.3 ms, 270,682 bytes** |
-| 32 | 2.9 ms, 58,553 bytes | 13.0 ms, 261,440 bytes |
-| 48 | 3.1 ms, 58,142 bytes | 15.8 ms, 257,195 bytes |
+| 4 | 3.0 ms, 64,549 bytes | 12.9 ms, 297,089 bytes |
+| 8 | 3.6 ms, 61,384 bytes | 17.3 ms, 282,734 bytes |
+| **16** | **4.2 ms, 59,599 bytes** | **23.2 ms, 270,682 bytes** |
+| 32 | 5.1 ms, 58,553 bytes | 33.0 ms, 261,440 bytes |
+| 48 | 5.6 ms, 58,142 bytes | 41.7 ms, 257,195 bytes |
 
-The encoder before (five filters tried for every row, a hash of three bytes, 48 positions) took 7.6 ms and 69,808 bytes for the frame, and 33.1 ms and 291,168 bytes for the photograph. The settings are constants of `src/png.c`, not arguments: `tools/bench_png.c` says how to compile the encoder with others and time it on a picture.
+The encoder before (five filters tried for every row, a hash of three bytes, 48 positions) took 15.0 ms and 69,808 bytes for the frame, and 70.0 ms and 291,168 bytes for the photograph. Inside Example 1's loop, where the GPU's work has run between two encodings, `encode_png` took 20.0 ms before and takes 5.6 ms, and a frame went from 30.8 ms to 18.5 ms. The settings are constants of `src/png.c`, not arguments: `tools/bench_png.c` says how to compile the encoder with others and time it on a picture.
 
 The encoder's output depends only on the pixels and is the same on every platform, so the tests compare whole files with [test/reference](test/reference).
 
