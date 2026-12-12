@@ -384,25 +384,73 @@ mrb_value image_encode_png(mrb_state *mrb, mrb_value self) {
   return encode(mrb, img);
 }
 
+/* write_png writes the file with POSIX calls, on all but Windows. */
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 mrb_value image_write_png(mrb_state *mrb, mrb_value self) {
   const char *path;
   mrb_value img, png;
-  FILE *fp;
-  size_t len, written;
-  int failed;
+  size_t len;
 
   mrb_get_args(mrb, "zo", &path, &img);
   png = encode(mrb, img);
   len = (size_t)RSTRING_LEN(png);
 
-  /* C stdio, so the gem needs no mruby-io. */
-  fp = fopen(path, "wb");
-  if (!fp) goto fail;
-  written = fwrite(RSTRING_PTR(png), 1, len, fp);
-  failed = written != len;
-  if (fclose(fp) != 0) failed = 1;
-  if (failed) goto fail;
-  return mrb_int_value(mrb, (mrb_int)len);
+#ifndef _WIN32
+  {
+    /* The new bytes go over the old ones, and then the file is cut to their
+     * length; it is not opened with O_TRUNC. On ext4 (auto_da_alloc, the
+     * default), closing a file that was truncated to 0 starts writing it to
+     * the disk, and the next truncation waits until that write has ended: a
+     * program that writes the same file in every frame waited for a slow SD
+     * card for 0.1 to 1.5 s (mruby-gpu-examples#11). POSIX calls, not
+     * mruby-io, so the gem still needs no mruby-io. */
+    const char *p = RSTRING_PTR(png);
+    size_t left = len;
+    struct stat st;
+    int fd = open(path, O_WRONLY | O_CREAT, 0666);
+    if (fd < 0) goto fail;
+    while (left > 0) {
+      ssize_t n = write(fd, p, left);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) goto fail_fd;
+      if (n == 0) { errno = EIO; goto fail_fd; }
+      p += n;
+      left -= (size_t)n;
+    }
+    /* Only a regular file has a length to cut: a FIFO or /dev/stdout is
+     * only written to. */
+    if (fstat(fd, &st) != 0) goto fail_fd;
+    if (S_ISREG(st.st_mode) && st.st_size > (off_t)len && ftruncate(fd, (off_t)len) != 0) goto fail_fd;
+    if (close(fd) != 0) goto fail;
+    return mrb_int_value(mrb, (mrb_int)len);
+
+  fail_fd:
+    {
+      int err = errno;
+      close(fd);
+      errno = err;
+    }
+    goto fail;
+  }
+#else
+  {
+    /* C stdio, so the gem needs no mruby-io. */
+    FILE *fp = fopen(path, "wb");
+    size_t written;
+    int failed;
+    if (!fp) goto fail;
+    written = fwrite(RSTRING_PTR(png), 1, len, fp);
+    failed = written != len;
+    if (fclose(fp) != 0) failed = 1;
+    if (failed) goto fail;
+    return mrb_int_value(mrb, (mrb_int)len);
+  }
+#endif
 
 fail:
   {
