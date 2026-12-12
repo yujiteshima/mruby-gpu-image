@@ -1,0 +1,58 @@
+#version 450
+
+// colormap: float32 values -> RGB bytes, through a 256-entry table.
+//
+// One invocation handles four pixels, which are exactly three 32-bit words
+// of the output (12 bytes), so no two invocations write the same word and the
+// uint8 output needs no 8-bit storage access.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly  buffer Src { float src[]; };  // n values
+layout(set = 0, binding = 1) writeonly buffer Dst { uint  dst[]; };  // 3n bytes, as words
+// Entries 0..255 are the colormap and entry 256 is the color of NaN. One
+// entry is r | g << 8 | b << 16.
+layout(set = 0, binding = 2) readonly  buffer Lut { uint  lut[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  n;      // pixels
+    float vmin;   // the value of the first table entry
+    float range;  // vmax - vmin; 0 sends every finite value to the first entry
+} pc;
+
+uint color(uint i) {
+    if (i >= pc.n) return 0u;
+    float x = src[i];
+
+    // NaN and infinity are found from the bits, not with isnan() and isinf():
+    // a driver that compiles with fast math may drop those.
+    uint bits = floatBitsToUint(x);
+    uint mag  = bits & 0x7fffffffu;
+    if (mag > 0x7f800000u) return lut[256];                               // NaN
+    if (mag == 0x7f800000u) return lut[(bits >> 31) != 0u ? 0u : 255u];   // -inf, +inf
+
+    // matplotlib: Normalize, then Colormap.__call__ with N = 256. A value
+    // below vmin gets the first entry, and vmax and above get the last.
+    float t = pc.range > 0.0 ? (x - pc.vmin) / pc.range : 0.0;
+    return lut[uint(clamp(t * 256.0, 0.0, 255.0))];
+}
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;   // pixels 4q .. 4q+3, words 3q .. 3q+2
+    uint p = q * 4u;
+    if (p >= pc.n) return;
+
+    uint c0 = color(p);
+    uint c1 = color(p + 1u);
+    uint c2 = color(p + 2u);
+    uint c3 = color(p + 3u);
+
+    // Bytes r0 g0 b0 r1 | g1 b1 r2 g2 | b2 r3 g3 b3. The buffer's memory is
+    // a whole number of words, so only whole words past the last byte are
+    // left out.
+    uint w     = q * 3u;
+    uint words = (pc.n * 3u + 3u) / 4u;
+    dst[w] = c0 | (c1 << 24);
+    if (w + 1u < words) dst[w + 1u] = (c1 >> 8) | (c2 << 16);
+    if (w + 2u < words) dst[w + 2u] = (c2 >> 16) | (c3 << 8);
+}

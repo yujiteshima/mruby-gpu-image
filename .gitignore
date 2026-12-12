@@ -1,0 +1,20 @@
+# Build artifacts
+*.o
+*.a
+build/
+
+# What the tests write, and the Python environment for tools/check_png.py
+test/out_*.png
+.venv/
+__pycache__/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+tags
+
+# OS
+.DS_Store
+Thumbs.db
