@@ -58,6 +58,7 @@ static float to_float(double v) {
 /* cval as float32 bits. NaN and the infinities are fine; a finite value
  * that no float32 holds is a mistake, as in GPU::Image.colormap. */
 static long cval_bits(double cval, uint32_t *out) {
+  *out = 0; /* GCC cannot see that gpu_img_fail() returns -1 */
   if (isfinite(cval) && fabs(cval) > (double)FLT_MAX) {
     return gpu_img_fail(GPU_IMG_ARGUMENT, "cval must be a float32 value, got %g", cval);
   }
