@@ -2,16 +2,31 @@
  *
  * One dispatch of shader/colormap.comp finds each value's entry in a table of
  * 256 colors and writes three bytes. The arithmetic that decides the entry,
- * matplotlib's Normalize and Colormap, is done here on the host, once for
- * each entry instead of once for each value: the host finds the smallest
- * float that gets each entry, and the shader only compares. So the result
- * does not depend on how a device rounds, and it is matplotlib's.
+ * matplotlib's Normalize and Colormap, is done once for each entry instead
+ * of once for each value: the table has the smallest float that gets each
+ * entry, and the shader only compares. So the result does not depend on how
+ * a device rounds, and it is matplotlib's.
+ *
+ * Who makes the table depends on the limits:
+ *
+ *  - Limits the caller gave: the host, in float64 (table_fill).
+ *  - No limit given: the GPU, in the same batch. shader/limits.comp finds
+ *    the smallest and the largest finite value, and shader/limits_table.comp
+ *    makes the table from them with integer arithmetic that gives the host's
+ *    words bit for bit (shader/thresholds.glsl). The host never reads the
+ *    values, so the colormap does not wait for the dispatches before it.
+ *  - One limit given: the host reads the values and scans them for the
+ *    other, because the limit that was given may be on the wrong side of the
+ *    data, and that is an error the call itself raises.
  *
  * README.md, "Design", lists the rules.
  */
 #include "image_internal.h"
 #include "colormap_data.h"
+#include "limits_plan.h"
 #include "shader/colormap_spv.h"
+#include "shader/limits_spv.h"
+#include "shader/limits_table_spv.h"
 #include <float.h>
 #include <math.h>
 #include <string.h>
@@ -63,12 +78,48 @@ static gpu_rt_buffer   *table_buf;
 static mrb_bool         table_ready;
 static table_key        table_for;
 
+/* For limits taken from the data on the GPU. These buffers are kept from one
+ * call to the next and written again by each call's dispatches, never by the
+ * host after they are made: dispatches run in the order they were recorded,
+ * so a colormap that still waits in the batch reads what its own call wrote.
+ *
+ *  - limits_bufs: what each level of the reduction writes, for an array of
+ *    `limits_count` elements (0: none yet). The last one holds one pair, the
+ *    limits.
+ *  - data_tables: one table for each colormap. The host writes the colors
+ *    once, and shader/limits_table.comp the rest in every call.
+ *    `data_table_ready` is set only after the colors are written. */
+static gpu_rt_pipeline *limits_pipe;
+static gpu_rt_pipeline *limits_table_pipe;
+static gpu_rt_buffer   *limits_bufs[IMAGE_LIMITS_MAX_LEVELS];
+static size_t           limits_count;
+static gpu_rt_buffer   *data_tables[COLORMAP_COUNT];
+static mrb_bool         data_table_ready[COLORMAP_COUNT];
+
+static void limits_bufs_release(mrb_state *mrb) {
+  limits_count = 0;
+  for (int i = 0; i < IMAGE_LIMITS_MAX_LEVELS; i++) {
+    if (limits_bufs[i]) gpu_rt_buffer_release(mrb, limits_bufs[i]);
+    limits_bufs[i] = NULL;
+  }
+}
+
 void image_colormap_final(mrb_state *mrb) {
   if (table_buf) gpu_rt_buffer_release(mrb, table_buf);
   table_buf = NULL;
   table_ready = FALSE;
+  limits_bufs_release(mrb);
+  for (int i = 0; i < COLORMAP_COUNT; i++) {
+    if (data_tables[i]) gpu_rt_buffer_release(mrb, data_tables[i]);
+    data_tables[i] = NULL;
+    data_table_ready[i] = FALSE;
+  }
   gpu_rt_pipeline_release(mrb, colormap_pipe);   /* NULL is ignored */
+  gpu_rt_pipeline_release(mrb, limits_pipe);
+  gpu_rt_pipeline_release(mrb, limits_table_pipe);
   colormap_pipe = NULL;
+  limits_pipe = NULL;
+  limits_table_pipe = NULL;
 }
 
 /* The key of a float: an integer that orders as the floats do, from
@@ -108,9 +159,9 @@ static uint32_t entry_of(float x, const table_key *k) {
   return (uint32_t)s;   /* 0 <= s < 256, and never NaN: the range is finite and not 0 */
 }
 
-/* Fill `words` with the table for `k`. */
-static void table_fill(uint32_t words[TABLE_WORDS], const table_key *k) {
-  const colormap_def *def = &colormap_defs[k->colormap];
+/* Fill words[0..255] with the colors of a colormap. */
+static void table_colors(uint32_t words[256], int colormap) {
+  const colormap_def *def = &colormap_defs[colormap];
 
   for (uint32_t i = 0; i < 256; i++) {
     if (def->rgb) {
@@ -121,6 +172,11 @@ static void table_fill(uint32_t words[TABLE_WORDS], const table_key *k) {
       words[i] = i * 0x010101u;
     }
   }
+}
+
+/* Fill `words` with the table for `k`. */
+static void table_fill(uint32_t words[TABLE_WORDS], const table_key *k) {
+  table_colors(words, k->colormap);
 
   if (k->vmin == k->vmax) {
     /* matplotlib's Normalize gives 0 for every value then, NaN and infinity
@@ -184,6 +240,95 @@ static gpu_rt_buffer *colormap_table(mrb_state *mrb, gpu_rt_context *ctx, const 
   table_for = *k;
   table_ready = TRUE;
   return table_buf;
+}
+
+/* A buffer of `words` 32-bit words. */
+static gpu_rt_buffer *words_buffer(mrb_state *mrb, gpu_rt_context *ctx, uint32_t words) {
+  gpu_rt_buffer_desc desc = {
+    .usage = GPU_RT_BUFFER_STORAGE,
+    .dtype = GPU_RT_DTYPE_INT32,
+    .ndim = 1, .shape = { words },
+  };
+  return gpu_rt_buffer_create(mrb, ctx, &desc);
+}
+
+/* The table of `colormap` for the limits of `src` itself, its smallest and
+ * its largest finite value: record the dispatches that find the limits and
+ * fill the table, and return the table. Nothing is read on the host. `src`
+ * has `n` elements, and n is not 0. */
+static gpu_rt_buffer *colormap_data_table(mrb_state *mrb, gpu_rt_context *ctx, gpu_rt_buffer *src,
+                                          size_t n, int colormap) {
+  image_limits_plan plan;
+  image_limits_status status = image_limits_plan_make(n, &plan);
+  gpu_rt_buffer *in = src, *table;
+
+  if (status != IMAGE_LIMITS_OK) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "colormap: %s", image_limits_status_message(status));
+  }
+
+  if (!limits_pipe) {
+    gpu_rt_layout layout = { .storage_buffers = 2, .push_constant_size = 8 };
+    limits_pipe = gpu_rt_pipeline_create(mrb, ctx, image_limits_spv, sizeof(image_limits_spv),
+                                         &layout, "colormap_limits", NULL);
+  }
+  if (!limits_table_pipe) {
+    gpu_rt_layout layout = { .storage_buffers = 2 };
+    limits_table_pipe = gpu_rt_pipeline_create(mrb, ctx, image_limits_table_spv,
+                                               sizeof(image_limits_table_spv), &layout,
+                                               "colormap_table", NULL);
+  }
+
+  /* The buffers of the reduction, for this many elements. If a creation
+   * raises, limits_count stays 0 and the next call starts again. */
+  if (limits_count != n) {
+    limits_bufs_release(mrb);
+    for (uint32_t i = 0; i < plan.levels; i++) {
+      limits_bufs[i] = words_buffer(mrb, ctx, 2u * plan.level[i].groups);
+    }
+    limits_count = n;
+  }
+
+  /* The table, with its colors. If the mapping raises, the flag stays FALSE
+   * and the next call releases this buffer and starts again. */
+  if (!data_table_ready[colormap]) {
+    uint32_t colors[256];
+    void *mem;
+
+    if (data_tables[colormap]) gpu_rt_buffer_release(mrb, data_tables[colormap]);
+    data_tables[colormap] = NULL;
+    table_colors(colors, colormap);
+    data_tables[colormap] = words_buffer(mrb, ctx, TABLE_WORDS);
+    mem = gpu_rt_buffer_map(mrb, data_tables[colormap]);
+    memcpy(mem, colors, sizeof(colors));
+    gpu_rt_buffer_unmap(mrb, data_tables[colormap]);
+    data_table_ready[colormap] = TRUE;
+  }
+  table = data_tables[colormap];
+
+  for (uint32_t i = 0; i < plan.levels; i++) {
+    uint32_t pc[2] = { plan.level[i].count, i > 0 };   /* elements, and whether they are pairs */
+    gpu_rt_buffer *bufs[2] = { in, limits_bufs[i] };
+    gpu_rt_dispatch_desc d = {
+      .pipeline = limits_pipe,
+      .buffers = bufs, .buffer_count = 2,
+      .push_constants = pc, .push_constant_size = sizeof(pc),
+      .groups = { plan.level[i].groups },
+      .label = "colormap_limits",
+    };
+    gpu_rt_dispatch(mrb, &d);
+    in = limits_bufs[i];
+  }
+  {
+    gpu_rt_buffer *bufs[2] = { in, table };   /* `in` is the one pair that is left */
+    gpu_rt_dispatch_desc d = {
+      .pipeline = limits_table_pipe,
+      .buffers = bufs, .buffer_count = 2,
+      .groups = { 256u / GROUP_SIZE },   /* one invocation for each word */
+      .label = "colormap_table",
+    };
+    gpu_rt_dispatch(mrb, &d);
+  }
+  return table;
 }
 
 static int colormap_index(mrb_state *mrb, mrb_value name) {
@@ -254,7 +399,7 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
   size_t n;
   int index;
   double vmin = 0.0, vmax = 0.0;
-  mrb_bool has_vmin, has_vmax;
+  mrb_bool has_vmin, has_vmax, from_data;
 
   mrb_get_args(mrb, "o|o:", &a, &name, &kw);
 
@@ -274,9 +419,12 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
   }
 
   /* A limit that was not given is the smallest or the largest finite value,
-   * as in matplotlib's imshow. This reads the values on the host, so it
-   * waits for the dispatches that write them. */
-  if (!has_vmin || !has_vmax) {
+   * as in matplotlib's imshow. When neither was given, the GPU finds both
+   * (colormap_data_table) and nothing is read here. When one was given, the
+   * values are read on the host, which waits for the dispatches that write
+   * them: only so can a limit on the wrong side of the data be an error. */
+  from_data = !has_vmin && !has_vmax && n > 0;
+  if (!from_data && (!has_vmin || !has_vmax)) {
     float lo = INFINITY, hi = -INFINITY;
     if (n > 0) {
       const float *values = (const float *)gpu_rt_buffer_map(mrb, src);
@@ -323,7 +471,27 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
   result = gpu_rt_buffer_wrap(mrb, uint8, dst);
   if (n == 0) return result;
 
-  table = colormap_table(mrb, ctx, &key);
+  if (from_data) {
+    /* An image too large for the colormap's one dispatch must leave nothing
+     * in the batch: gpu_rt_dispatch() would raise for it below, but only
+     * after the limits' dispatches, which are smaller, were recorded. The
+     * message is the runtime's. */
+    size_t groups = ((n + PIXELS_PER_INVOCATION - 1) / PIXELS_PER_INVOCATION + GROUP_SIZE - 1) / GROUP_SIZE;
+    gpu_rt_device_info info;
+
+    gpu_rt_context_info(mrb, ctx, &info);
+    if (groups > info.max_workgroups) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR,
+                 "colormap: array too large for one dispatch: %i workgroups needed, device allows %i "
+                 "(about %i elements)",
+                 (mrb_int)groups, (mrb_int)info.max_workgroups,
+                 (mrb_int)info.max_workgroups * (mrb_int)(GROUP_SIZE * PIXELS_PER_INVOCATION));
+    }
+    table = colormap_data_table(mrb, ctx, src, n, index);
+  }
+  else {
+    table = colormap_table(mrb, ctx, &key);
+  }
   if (!colormap_pipe) {
     gpu_rt_layout layout = { .storage_buffers = 3, .push_constant_size = 4 };
     colormap_pipe = gpu_rt_pipeline_create(mrb, ctx, image_colormap_spv,

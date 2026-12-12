@@ -20,8 +20,8 @@ MRuby::Gem::Specification.new('mruby-gpu-image') do |spec|
   # with mruby-gpu-runtime. The PNG encoder is in src/png.c and needs no zlib
   # or libpng, and files are written with C stdio, so mruby-io is not needed.
 
-  # The shader needs nothing here. Its SPIR-V is committed as a header
-  # (src/shader/colormap_spv.h, written by `make -C shader`), and
-  # src/colormap.c includes it, so the build runs no glslang and the binary
-  # reads no shader file. See shader/Makefile.
+  # The shaders need nothing here. Their SPIR-V is committed as headers
+  # (src/shader/*_spv.h, written by `make -C shader`), and src/colormap.c
+  # includes them, so the build runs no glslang and the binary reads no
+  # shader file. See shader/Makefile.
 end
