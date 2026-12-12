@@ -418,9 +418,24 @@ else
   # The other dtypes are not taken.
   assert_raise("colormap(int32) -> TypeError", TypeError) { GPU::Image.colormap(GPU::Int32.zeros(2, 2)) }
   assert_raise("colormap(uint16) -> TypeError", TypeError) { GPU::Image.colormap(GPU::UInt16.zeros(2, 2)) }
-  assert_raise("colormap(the complex result of rfft) -> GPU::ShapeError", GPU::ShapeError) do
-    GPU::Image.colormap(GPU::SFloat.new(8).seq.rfft)
+  # A complex array is a float32 buffer with one more dimension, [n, 2] or
+  # [h, w, 2], so it is told apart by its class.
+  spectrum = GPU::SFloat.new(8).seq.rfft
+  assert_raise("colormap(the complex result of rfft) -> TypeError", TypeError) { GPU::Image.colormap(spectrum) }
+  spectrum2 = GPU::SFloat.new(4, 4).seq.fft2
+  assert_raise("colormap(the complex result of fft2) -> TypeError", TypeError) { GPU::Image.colormap(spectrum2) }
+  begin
+    GPU::Image.colormap(spectrum2)
+  rescue TypeError => e
+    assert_true("the message points to .real and .magnitude",
+                e.message.include?(".real") && e.message.include?(".magnitude"), e.message)
   end
+  assert_true("a complex array has no colormap method", !spectrum2.respond_to?(:colormap))
+  assert_equal("colormap of the real part of fft2's result", [4, 4, 3], spectrum2.real.colormap.shape)
+  assert_equal("fft2, ifft2, real, colormap: the image again",
+               GPU::Image.colormap(GPU::SFloat.new(4, 4).seq, :gray, vmin: -0.5, vmax: 15.5).to_a,
+               GPU::SFloat.new(4, 4).seq.fft2.ifft2.real.colormap(:gray, vmin: -0.5, vmax: 15.5).to_a)
+  assert_raise("encode_png(a complex array) -> TypeError", TypeError) { GPU::Image.encode_png(spectrum2) }
   assert_raise("encode_png(uint16) -> TypeError", TypeError) { GPU::Image.encode_png(GPU::UInt16.zeros(2, 2)) }
   assert_raise("encode_png(int32) -> TypeError", TypeError) { GPU::Image.encode_png(GPU::Int32.zeros(2, 2, 3)) }
 

@@ -67,7 +67,9 @@ Give both limits when you can. Finding them reads the values on the host, which 
 
 An image may have at most `GPU.info[:max_workgroups] * 256` pixels, which is what one dispatch can cover; a larger one raises `ArgumentError`. On the Raspberry Pi 5 (V3D) that is 16,776,960 pixels, just under 4096×4096. mruby-gpu-narray has the same limit for its element-wise operations.
 
-Errors: `TypeError` for anything but a float32 array, `GPU::ShapeError` unless it has two dimensions, `ArgumentError` for an unknown name.
+`colormap` takes a `GPU::SFloat`. A complex array (`GPU::SComplex`, the result of `rfft` or `fft2`) is not taken, although its buffer is float32 too: it raises `TypeError`. Color a real array made from it instead, as in `spectrum.real.colormap`. (mruby-gpu-narray's `.magnitude` is another one, for one-dimensional spectra today.)
+
+Errors: `TypeError` for anything but a `GPU::SFloat`, `GPU::ShapeError` unless it has two dimensions, `ArgumentError` for an unknown name.
 
 ### `write_png` and `encode_png`
 
@@ -83,7 +85,7 @@ Two limits to know:
 - **A failed write can leave a cut-off file.** `write_png` opens the path itself for writing, so if the write then fails (a full disk, say), what is left is a truncated file, and an earlier file of that name is gone. It does not write to a temporary file and rename it, because the path may be something that must not be replaced, such as `/dev/stdout` or a FIFO. A program that needs the old file to survive can write to another name and rename it.
 - **Where mruby limits the length of a String, large images cannot be encoded.** The encoder's memory is three Strings, so that the garbage collector frees them whatever happens. mruby caps a String at 1 MiB by default (`MRB_STR_LENGTH_MAX`) on every platform but Linux, macOS, FreeBSD and OpenBSD. There, `encode_png` and `write_png` raise `ArgumentError` ("string too long") for an image of more than about 780 kB of pixels, which is about 510×510 RGB or 880×880 gray. Build mruby with a larger `MRB_STR_LENGTH_MAX`, or 0 for no cap, to lift it.
 
-Errors: `TypeError` for anything but a uint8 array, `GPU::ShapeError` for any other shape or an extent of 0. A file that cannot be written raises the `SystemCallError` for the reason (`Errno::ENOENT`, ...) in a build with mruby-errno, which the `default` gembox has, and a `RuntimeError` otherwise.
+Errors: `TypeError` for anything but a `GPU::UInt8`, `GPU::ShapeError` for any other shape or an extent of 0. A file that cannot be written raises the `SystemCallError` for the reason (`Errno::ENOENT`, ...) in a build with mruby-errno, which the `default` gembox has, and a `RuntimeError` otherwise.
 
 ## Design
 

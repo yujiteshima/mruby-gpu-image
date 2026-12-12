@@ -258,7 +258,7 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
 
   mrb_get_args(mrb, "o|o:", &a, &name, &kw);
 
-  src = image_array_arg(mrb, a, GPU_RT_DTYPE_FLOAT32, "the values");
+  src = image_array_arg(mrb, a, GPU_RT_DTYPE_FLOAT32, "SFloat", "the values");
   if (gpu_rt_buffer_ndim(mrb, src) != 2) {
     image_shape_error(mrb, src, "the values", "two-dimensional, [height, width]");
   }

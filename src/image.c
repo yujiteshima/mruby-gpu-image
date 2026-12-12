@@ -4,17 +4,27 @@
 #include <string.h>
 
 gpu_rt_buffer *image_array_arg(mrb_state *mrb, mrb_value obj, gpu_rt_dtype dtype,
-                               const char *what) {
+                               const char *class_name, const char *what) {
+  struct RClass *gpu = mrb_module_get(mrb, "GPU");
   gpu_rt_buffer *buf = gpu_rt_buffer_check(mrb, obj);
+
   if (!buf) {
-    mrb_raisef(mrb, E_TYPE_ERROR, "%s must be a GPU array of %s, got %C",
-               what, gpu_rt_dtype_name(mrb, dtype), mrb_obj_class(mrb, obj));
+    mrb_raisef(mrb, E_TYPE_ERROR, "%s must be a GPU::%s, got %C",
+               what, class_name, mrb_obj_class(mrb, obj));
   }
-  if (gpu_rt_buffer_dtype(mrb, buf) != dtype) {
-    mrb_raisef(mrb, E_TYPE_ERROR, "%s must be a GPU array of %s, got %s (%C)",
-               what, gpu_rt_dtype_name(mrb, dtype),
-               gpu_rt_dtype_name(mrb, gpu_rt_buffer_dtype(mrb, buf)),
-               mrb_obj_class(mrb, obj));
+  /* The class says what the elements mean, and the buffer's dtype does not:
+   * a GPU::SComplex of shape S is a float32 buffer of shape S + [2]. */
+  if (mrb_class_defined_under(mrb, gpu, "SComplex") &&
+      mrb_obj_is_kind_of(mrb, obj, mrb_class_get_under(mrb, gpu, "SComplex"))) {
+    mrb_raisef(mrb, E_TYPE_ERROR,
+               "%s must be a GPU::%s, got a complex array (%C); take its .real or its .magnitude first",
+               what, class_name, mrb_obj_class(mrb, obj));
+  }
+  if (!mrb_obj_is_kind_of(mrb, obj, mrb_class_get_under(mrb, gpu, class_name)) ||
+      gpu_rt_buffer_dtype(mrb, buf) != dtype) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "%s must be a GPU::%s, got %C (%s)",
+               what, class_name, mrb_obj_class(mrb, obj),
+               gpu_rt_dtype_name(mrb, gpu_rt_buffer_dtype(mrb, buf)));
   }
   return buf;
 }

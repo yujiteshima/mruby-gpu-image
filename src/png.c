@@ -339,7 +339,7 @@ size_t png_encode(const uint8_t *pixels, uint32_t width, uint32_t height,
 
 /* Encode `img` and return the file as a String. */
 static mrb_value encode(mrb_state *mrb, mrb_value img) {
-  gpu_rt_buffer *buf = image_array_arg(mrb, img, GPU_RT_DTYPE_UINT8, "the image");
+  gpu_rt_buffer *buf = image_array_arg(mrb, img, GPU_RT_DTYPE_UINT8, "UInt8", "the image");
   static const char expected[] =
     "[height, width] (gray) or [height, width, 3] (RGB), with no extent of 0";
   uint32_t shape[GPU_RT_MAX_DIMS];

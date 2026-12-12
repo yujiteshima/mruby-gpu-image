@@ -18,10 +18,12 @@
 
 /* ---- image.c ---- */
 
-/* The buffer behind `obj`, which must be an array of `dtype`. Raises
- * TypeError otherwise; `what` names the argument in the message. */
+/* The buffer behind `obj`, which must be an array of the class GPU::<class_name>
+ * with elements of `dtype`. Raises TypeError otherwise; `what` names the
+ * argument in the message. The class is checked as well as the dtype: a
+ * GPU::SComplex is a float32 buffer too, with one more dimension. */
 gpu_rt_buffer *image_array_arg(mrb_state *mrb, mrb_value obj, gpu_rt_dtype dtype,
-                               const char *what);
+                               const char *class_name, const char *what);
 
 /* Raise GPU::ShapeError: "<what> must be <expected>, got shape [..]". */
 mrb_noreturn void image_shape_error(mrb_state *mrb, gpu_rt_buffer *buf,
