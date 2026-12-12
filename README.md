@@ -7,10 +7,14 @@
 🚧 **Work in progress**, as part of the Ruby Association Grant 2026 project "Expanding GPU computing libraries for mruby" ([selection result](https://www.ruby.or.jp/en/news/20261102)). Colormaps and PNG output work today; the filters are planned.
 
 ```ruby
-spectrum = ...                                   # a GPU::SFloat of shape [256, 256]
-rgb = GPU::Image.colormap(spectrum, :viridis)    # a GPU::UInt8 of shape [256, 256, 3], made on the GPU
-GPU::Image.write_png("spectrum.png", rgb)        # only now do the pixels reach the host
+f    = GPU::SFloat.new(256).seq
+grid = f.reshape(1, 256) * f.reshape(256, 1)     # a GPU::SFloat of shape [256, 256]
+rgb  = GPU::Image.colormap(grid, :viridis)       # a GPU::UInt8 of shape [256, 256, 3], made on the GPU
+GPU::Image.write_png("grid.png", rgb)            # only now do the pixels reach the host
+GPU::Image.write_png("crop.png", rgb[64...192, 64...192, 1])   # two dimensions: a grayscale PNG
 ```
+
+[examples/colormap_png.rb](examples/colormap_png.rb) is this, with fixed limits and another colormap.
 
 It builds on [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime) (the Vulkan core) and [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray) (the arrays). Like the other GPU gems, it links only against the Vulkan loader: the shaders are written for this gem instead of pulling in a large library such as OpenCV, and the PNG encoder is part of the gem, so there is no zlib or libpng to install.
 
@@ -121,11 +125,11 @@ Name the branch: mruby clones `master` when none is given, and the repository ha
 ## Tests
 
 ```sh
-# in an mruby built with this gem and its test helper, test/capi
+# in an mruby built with this gem
 /path/to/mruby/build/host/bin/mruby test/image_test.rb
 ```
 
-The script ends with `ALL TESTS PASSED`. `test/capi` is a test-only gem: it makes arrays from host values and reads an array's bytes, through mruby-gpu-runtime's C API. List it in `build_config.rb` next to this gem (`conf.gem '/path/to/mruby-gpu-image/test/capi'`).
+The script ends with `ALL TESTS PASSED`.
 
 The tests compare the encoder's output with the files in [test/reference](test/reference), byte for byte. Those files are checked with decoders the gem did not write:
 

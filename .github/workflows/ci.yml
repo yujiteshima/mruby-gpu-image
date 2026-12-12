@@ -36,11 +36,10 @@ env:
 
   # Test-only gems inside this repository: directories relative to the
   # repository root, separated by spaces. Every suite lists them in the build
-  # configuration by path, right after this checkout. Here, test/capi gives
-  # test/image_test.rb arrays made from host values, and an array's bytes.
+  # configuration by path, right after this checkout.
   #
   # Leave it empty (TEST_GEMS: '') when the gem has none.
-  TEST_GEMS: test/capi
+  TEST_GEMS: ''
 
   # The SPIR-V this repository ships: file patterns relative to the repository
   # root, separated by spaces. The "Check the SPIR-V" job runs spirv-val on
