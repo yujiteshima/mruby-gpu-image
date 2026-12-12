@@ -74,7 +74,7 @@ Errors: `TypeError` for anything but a `GPU::SFloat`, `GPU::ShapeError` unless i
 ### `write_png` and `encode_png`
 
 ```ruby
-GPU::Image.write_png("out.png", rgb)    # => 57660, the bytes written
+GPU::Image.write_png("out.png", rgb)    # => 13175, the bytes written
 png = GPU::Image.encode_png(rgb)        # => the same bytes, as a String
 ```
 
@@ -109,12 +109,26 @@ The tables of viridis, magma, inferno and plasma are matplotlib's ([`_cm_listed.
 
 PNG needs zlib's format, and the gem should not need a system library. A PNG whose data is only stored, not compressed, is valid, but a 256×256 RGB frame is then 197 kB every time. So [src/png.c](src/png.c) compresses, with the simplest method that helps:
 
-- each row gets the PNG filter (None, Sub, Up, Average or Paeth) whose result has the smallest sum of absolute values, the heuristic the PNG specification recommends;
-- an LZ77 matcher finds repeats in the 32 kB window;
+- the image gets one PNG filter, None, Sub, Up or Paeth: the one with which a sample of its rows compresses best;
+- an LZ77 matcher finds repeats of four bytes or more in the 32 kB window, trying 16 earlier positions for each;
 - the result is written with deflate's **fixed Huffman codes**, which need no code tables to be built or sent;
 - if that comes out larger than the data, as it does for noise, the data is stored instead. A file is then its pixels, one filter byte for each row, 5 bytes for each 65535 bytes of those, and 63 bytes more.
 
-That is about 400 lines of C, with CRC-32 and Adler-32. On a 256×256 viridis image of a smooth function it writes 58 kB, 29% of the pixels, in 5 ms on an Apple M-series CPU. zlib's dynamic Huffman codes would be smaller still; that can be added later without changing the API.
+That is about 500 lines of C, with CRC-32 and Adler-32. zlib's dynamic Huffman codes would be smaller still; that can be added later without changing the API.
+
+**The filter.** The usual rule gives each row the filter whose result has the smallest sum of absolute values. It suits an encoder that builds Huffman codes, where small values get short codes. With the fixed codes a byte costs 8 or 9 bits whatever its value, and only matches make a file smaller, so the right filter is the one after which the rows repeat most. That depends on the picture: None for a picture out of a colormap, whose few colours come again as they are; Sub for a photograph; Up or Paeth for gradients and fine patterns. The encoder measures it: it compresses a sixteenth of the rows (8 to 16 rows in the middle of each 256) with each of the four filters and takes the best for the whole image. The sample costs about a quarter of the encoding's time. It can choose differently from what the whole picture would. Of 18 pictures (Example 1's frame, other pictures out of colormaps, photographs, flat ones, text and noise) it took the best of the four filters for 17, and for the other the file is 0.7 % larger than with the best. Of 8 patterns made from formulas it took the best for 4; for the others the file is 4 % to 26 % larger than with the best, most where the middle of the picture is unlike the rest, as with rings around the centre. It never took a filter with which a file is many times larger, which None is for a gradient.
+
+**Time against size.** The time grows with the number of earlier positions tried for a match, and the file shrinks. The encoder alone (`tools/bench_png.c`), on an Apple M6:
+
+| Positions tried | Example 1's frame (256×256 RGB, viridis) | A photograph (640×480 RGB) |
+|---|---|---|
+| 4 | 1.0 ms, 64,549 bytes | 4.2 ms, 297,089 bytes |
+| 8 | 1.1 ms, 61,384 bytes | 6.5 ms, 282,734 bytes |
+| **16** | **1.5 ms, 59,599 bytes** | **9.0 ms, 270,682 bytes** |
+| 32 | 1.7 ms, 58,553 bytes | 13.8 ms, 261,440 bytes |
+| 48 | 1.9 ms, 58,142 bytes | 16.8 ms, 257,195 bytes |
+
+16 is where no picture that was measured came out more than 4 % larger than with the encoder before (five filters tried for every row, a hash of three bytes, 48 positions), which took 6.9 ms and 69,808 bytes for the frame and 30.1 ms and 291,168 bytes for the photograph. The settings are constants of `src/png.c`, not arguments: `tools/bench_png.c` says how to compile the encoder with others and time it on a picture.
 
 The encoder's output depends only on the pixels and is the same on every platform, so the tests compare whole files with [test/reference](test/reference).
 
