@@ -23,8 +23,14 @@ import zlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def decode(path):
-    """Return (width, height, channels, pixels) of an 8-bit gray or RGB PNG."""
+FILTERS = ["None", "Sub", "Up", "Average", "Paeth"]
+
+
+def decode(path, filters=None):
+    """Return (width, height, channels, pixels) of an 8-bit gray or RGB PNG.
+
+    The filter type of each row is added to the set `filters`, if one is given.
+    """
     data = open(path, "rb").read()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "bad signature"
     at = 8
@@ -50,6 +56,8 @@ def decode(path):
     for y in range(height):
         line = raw[y * (stride + 1):(y + 1) * (stride + 1)]
         kind, row = line[0], bytearray(line[1:])
+        if filters is not None:
+            filters.add(kind)
         for i in range(stride):
             a = row[i - channels] if i >= channels else 0
             b = prev[i]
@@ -117,6 +125,8 @@ def expected(use_matplotlib):
         noise.append((state >> 16) & 0xFF)
     table, source = viridis(use_matplotlib)
     ramp = b"".join(bytes(table[x]) for x in range(256)) * 16
+    rings = b"".join(bytes(table[(((x - 64) ** 2 + (y - 64) ** 2) >> 4) & 255])
+                     for y in range(128) for x in range(128))
     return {
         "gray16": (16, 16, 1, bytes(range(256))),
         "rgb16": (16, 16, 3, bytes(v for y in range(16) for x in range(16)
@@ -126,6 +136,11 @@ def expected(use_matplotlib):
         "gray1": (1, 1, 1, bytes([200])),
         "rgb1": (1, 1, 3, bytes([10, 20, 30])),
         "viridis_ramp": (256, 16, 3, ramp),
+        "rings": (200, 200, 1, bytes(((x * x + y * y) >> 5) & 255
+                                     for y in range(200) for x in range(200))),
+        "wave": (160, 120, 1, bytes((x * 37 + y * 2) & 255
+                                    for y in range(120) for x in range(160))),
+        "viridis_rings": (128, 128, 3, rings),
     }, source
 
 
@@ -136,19 +151,23 @@ def main():
     files = [a for a in args if not a.startswith("--")]
     if files:
         for path in files:
-            width, height, channels, pixels = decode(path)
-            print("%s: %dx%d, %s, first pixels %s" % (
+            used = set()
+            width, height, channels, pixels = decode(path, used)
+            print("%s: %dx%d, %s, filter %s, first pixels %s" % (
                 path, width, height, "gray" if channels == 1 else "RGB",
-                list(pixels[:4 * channels])))
+                "/".join(FILTERS[k] for k in sorted(used)), list(pixels[:4 * channels])))
         return 0
 
     images, source = expected(use_matplotlib)
     print("viridis from %s" % source)
     failed = 0
+    all_used = set()
     for name, want in sorted(images.items()):
         path = os.path.join(ROOT, "test", "reference", name + ".png")
         try:
-            got = decode(path)
+            used = set()
+            got = decode(path, used)
+            all_used |= used
             assert got[:3] == want[:3], "is %dx%d with %d channels" % got[:3]
             assert got[3] == want[3], "pixels differ"
             note = "zlib"
@@ -162,12 +181,18 @@ def main():
                         rgb = tuple(p) if c == 3 else (p[0],) * 3
                         assert rows[y][x] == rgb, "sips reads %r at (%d, %d), not %r" % (rows[y][x], x, y, rgb)
                 note += " and sips"
-            print("ok   %-13s %dx%d %s, %d bytes (%s)" % (
+            print("ok   %-13s %dx%d %s, %d bytes, filter %s (%s)" % (
                 name, want[0], want[1], "gray" if want[2] == 1 else "RGB",
-                os.path.getsize(path), note))
+                os.path.getsize(path), "/".join(FILTERS[k] for k in sorted(used)), note))
         except (AssertionError, zlib.error, OSError, subprocess.CalledProcessError) as e:
             failed += 1
             print("FAIL %-13s %s" % (name, e))
+    # The encoder chooses among these four, and the references are there to
+    # show each of them decoded.
+    missing = [FILTERS[k] for k in (0, 1, 2, 4) if k not in all_used]
+    if missing:
+        failed += 1
+        print("FAIL no reference uses the filter %s" % ", ".join(missing))
     print("%d images, %d failed" % (len(images), failed))
     return 1 if failed else 0
 

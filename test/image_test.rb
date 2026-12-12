@@ -103,6 +103,20 @@ FLAT = Array.new(512 * 64, 7)
 RAMP = []
 16.times { 256.times { |x| RAMP.push(x.to_f) } }
 
+# 200x200 gray: rings around the top left corner. Its 40200 bytes of rows are
+# more than deflate's window of 32768.
+RINGS = []
+200.times { |y| 200.times { |x| RINGS.push(((x * x + y * y) >> 5) & 255) } }
+
+# 160x120 gray: columns of unlike values that change slowly down the picture.
+WAVE = []
+120.times { |y| 160.times { |x| WAVE.push((x * 37 + y * 2) & 255) } }
+
+# 128x128 values 0..255 in rings around the middle, for viridis: a picture as
+# a colormap makes them, of few colours that come again far away.
+VIRIDIS_RINGS = []
+128.times { |y| 128.times { |x| VIRIDIS_RINGS.push(((((x - 64) * (x - 64) + (y - 64) * (y - 64)) >> 4) & 255).to_f) } }
+
 references = {
   "gray16"  => uint8([16, 16], GRAY16),
   "rgb16"   => uint8([16, 16, 3], RGB16),
@@ -113,6 +127,10 @@ references = {
   # Each value sits in the middle of its table entry: x + 0.5 of 256 steps.
   "viridis_ramp" => GPU::Image.colormap(sfloat([16, 256], RAMP), :viridis,
                                         vmin: -0.5, vmax: 255.5),
+  "rings"   => uint8([200, 200], RINGS),
+  "wave"    => uint8([120, 160], WAVE),
+  "viridis_rings" => GPU::Image.colormap(sfloat([128, 128], VIRIDIS_RINGS), :viridis,
+                                         vmin: -0.5, vmax: 255.5),
 }
 
 if WRITE_REFERENCES
