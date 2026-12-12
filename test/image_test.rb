@@ -435,6 +435,22 @@ else
   assert_true("limits from the GPU with GPU.sync_mode = :eager",
               eager.to_a == GPU::Image.colormap(third, :gray, vmin: 0, vmax: 2199).to_a)
 
+  # An image too large for the colormap's one dispatch raises before anything
+  # is recorded. Only where the device's limit is small enough to reach: on
+  # the Raspberry Pi 5 and on lavapipe it is 16,776,960 pixels.
+  most = GPU.info[:max_workgroups] * 256
+  if most < 4096 * 4096
+    huge = GPU::SFloat.new(most / 4096 + 1, 4096)
+    GPU.sync
+    assert_raise("colormap of more pixels than one dispatch covers -> ArgumentError", ArgumentError) do
+      GPU::Image.colormap(huge)
+    end
+    assert_equal("and nothing is left in the batch", 0, GPU.pending)
+    huge = nil
+  else
+    puts "(not run: this device covers #{most} pixels in one dispatch)"
+  end
+
   # Nothing is read back: the colormap goes into the batch of the dispatches
   # that make its values. Only a limit that was given makes the host read.
   field = GPU::SFloat.new(48, 64).seq

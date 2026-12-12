@@ -471,8 +471,27 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
   result = gpu_rt_buffer_wrap(mrb, uint8, dst);
   if (n == 0) return result;
 
-  table = from_data ? colormap_data_table(mrb, ctx, src, n, index)
-                    : colormap_table(mrb, ctx, &key);
+  if (from_data) {
+    /* An image too large for the colormap's one dispatch must leave nothing
+     * in the batch: gpu_rt_dispatch() would raise for it below, but only
+     * after the limits' dispatches, which are smaller, were recorded. The
+     * message is the runtime's. */
+    size_t groups = ((n + PIXELS_PER_INVOCATION - 1) / PIXELS_PER_INVOCATION + GROUP_SIZE - 1) / GROUP_SIZE;
+    gpu_rt_device_info info;
+
+    gpu_rt_context_info(mrb, ctx, &info);
+    if (groups > info.max_workgroups) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR,
+                 "colormap: array too large for one dispatch: %i workgroups needed, device allows %i "
+                 "(about %i elements)",
+                 (mrb_int)groups, (mrb_int)info.max_workgroups,
+                 (mrb_int)info.max_workgroups * (mrb_int)(GROUP_SIZE * PIXELS_PER_INVOCATION));
+    }
+    table = colormap_data_table(mrb, ctx, src, n, index);
+  }
+  else {
+    table = colormap_table(mrb, ctx, &key);
+  }
   if (!colormap_pipe) {
     gpu_rt_layout layout = { .storage_buffers = 3, .push_constant_size = 4 };
     colormap_pipe = gpu_rt_pipeline_create(mrb, ctx, image_colormap_spv,
