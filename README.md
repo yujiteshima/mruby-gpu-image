@@ -137,11 +137,14 @@ The GPU adds in float32, and SciPy in float64, rounding once at the end. For eac
 - 16 × 2⁻²⁴ × M for `zoom` with `order: 1`;
 - 0 for `zoom` with `order: 0`: the values are SciPy's, bit for bit, with -0.0 becoming +0.0 as it does there.
 
-Where SciPy gives NaN the result is NaN, and where it gives an infinity, the same infinity. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes SciPy's results, with these tolerances, for the tests. In the 115 cases of the committed file and 3,000 random ones (images of 1 to 200 pixels on a side, with NaN, infinities and -0.0 among the values), the largest difference was 30 % of the bound for `gaussian_filter`, 14 % for `zoom` and 2 % for `correlate` and `convolve`, on an Apple M6.
+Where SciPy gives NaN the result is NaN, and where it gives an infinity, the same infinity. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes SciPy's results, with these tolerances, for the tests. The committed file has 123 cases. 1,500 random ones had images of 1 to 200 pixels on a side, kernels of up to 9 × 9 and Gaussians of up to 73 taps, with NaN, infinities and -0.0 among the values. On an Apple M6 the largest difference in all of them was 36 % of the bound for `gaussian_filter`, 14 % for `zoom` and 2 % for `correlate` and `convolve`.
 
-Not within the bound: a sum that passes ±3.4e38 on the way, which SciPy's float64 sum can come back from and the GPU's float32 one cannot; and the sign of a zero that `gaussian_filter` returns, because SciPy's sum starts with the middle tap and the GPU's with +0.
+Not within the bound:
 
-Two places where SciPy 1.13 does not do what it means to, and this gem does not follow it (neither is in the fixtures):
+- A sum that passes ±3.4e38 on the way, which SciPy's float64 sum can come back from and the GPU's float32 one cannot.
+- The sign of a zero that `gaussian_filter` returns. SciPy's sum starts with the middle tap, and the GPU's with +0 or the first tap, as the compiler folds it.
+
+Two places where SciPy 1.13 does not do what it means to, and this gem does not follow it (neither is in the fixtures, and the random cases leave the first out):
 
 - `correlate` and `convolve` in `reflect` mode, on an axis of n pixels: a tap that falls at index −4n, −6n, −8n, ... reads outside the row, because `NI_InitFilterOffsets` maps it to −1 instead of 0. It takes a kernel that reaches that far, such as 1 × 17 on an image 2 pixels wide, whose first output pixel then gets the last pixel of the row before. The code is the same in SciPy's main branch today. `gaussian_filter` uses `correlate1d`, which is right.
 - The Gaussian's weights for a derivative compute the powers of x in int64, which wrap around once the radius to the power `order` passes 2⁶³: sigma 30 with `order: 10`, for one, gives weights that are silently wrong. This gem computes the powers in float64.
@@ -195,31 +198,50 @@ The encoder's output depends only on the pixels and is the same on every platfor
 
 ### The filters are one dispatch for each pass
 
-[shader/correlate.comp](shader/correlate.comp) makes one output pixel per invocation, in workgroups of 64 × 1 and a dispatch of ⌈width / 64⌉ × height groups. It serves `correlate`, `convolve`, each pass of `gaussian_filter` and its copy. Each invocation reads its kernel's weights from a buffer of float32 values, and the pixels under them. A pixel whose kernel lies inside the image does only that. Near an edge, a tap that falls outside the image reads `cval`, or the pixel the mode maps it to, with a modulo that holds at any distance: a kernel may be larger than the image, and a 33-tap Gaussian on an image of 4 pixels gives SciPy's result.
+Two shaders make the filters. [shader/filter_y.comp](shader/filter_y.comp) takes a kernel of more than one row: `gaussian_filter`'s pass down the columns, `correlate` and `convolve`, and the copy. [shader/filter_x.comp](shader/filter_x.comp) takes a kernel of one row: the pass along the rows. Each invocation makes several output pixels:
+
+- filter_y makes 4 pixels of a column. It makes 2 with a kernel of more than one column and at most 9 weights, 1 with a larger one, and 8 for the copy.
+- filter_x makes 4 pixels of a row.
+
+The pixels of an invocation share their input: 4 pixels of a pass of k taps read k + 3 values between them instead of 4k. The 64 invocations of a workgroup are neighbouring columns. Each read of filter_y is therefore 64 neighbouring floats. filter_x's reads are 4 floats apart, in the same cache lines.
+
+What a shader computes is decided before it runs. The mode, the flags, the kernel's extents and where the kernel sits are specialization constants. The flags are `correlate`'s leaving out of weights, `convolve`'s flip and the copy. C API 0.1 of mruby-gpu-runtime takes no specialization. So the binding writes the values into a copy of the shader's SPIR-V, as the defaults of its `OpSpecConstant` instructions. It keeps the pipeline for the next call with the same values, up to 32 pipelines. The driver then compiles the case at hand:
+
+- The loops over the taps have a known count. They are unrolled for up to 64 weights.
+- A mode is a few selects.
+- Nothing branches for each pixel or tap.
+
+A tap past an edge has its index folded back once, with selects (V3D has no integer division). Only a kernel larger than the image can reach more than a period past an edge. Such a kernel gets a variant of the shader that takes the index modulo the period, and a 33-tap Gaussian on an image of 4 pixels gives SciPy's result. The invocations past the last column or row compute the last one and store nothing, instead of returning early, so every branch stays uniform.
+
+The first version of this work had one shader for every case. It read its case from push constants and made one pixel per invocation. On the Raspberry Pi 5 it took 198 ms for `gaussian_filter(frame, 2.0)`, about 20 ns for each tap of each pixel:
+
+- V3D, the Pi's GPU, runs both sides of a branch whose lanes disagree. After the early return of the lanes past the edge, every branch counted as one.
+- The weights were read through the texture unit, one tap at a time, each read waiting for the one before.
+- The shader had 953 instructions and 54 temporaries, so the driver ran 2 threads per QPU instead of 4.
 
 `gaussian_filter` is separable, so it is two dispatches: axis 0 into an intermediate float32 image, then axis 1 of that. Each pixel then reads 2 × (2r + 1) taps instead of (2r + 1)². SciPy works the same way and rounds its intermediate image to float32 too, which keeps the two results close. The intermediate image is one buffer kept from call to call. Each call's first dispatch writes it and its second reads it, and the runtime runs the dispatches of a batch in the order they were recorded, each after the one before has finished, so a later call does not disturb one still waiting in the batch.
 
-The host decides what the GPU computes, in float64 and SciPy's way: the Gaussian's weights (`_gaussian_kernel1d`, with NumPy's pairwise sum for the normalization), where the kernel sits (`convolve`'s flip and origin), and which weights are left out. The shader gets that in 16 bytes of push constants: the width and the flags, the kernel's extents, its offsets and `cval`. The height is the dispatch's height in groups. 16 bytes keeps a batch at its full 256 dispatches, because the runtime counts every dispatch of a batch at the largest block's size, within 4096 bytes; 32 would halve it. A `GPU::SFloat` kernel is bound as the weights buffer as it is, with no copy and no read; the shader flips it for `convolve` and finds the weights to leave out from their bits.
+The host decides what the GPU computes, in float64 and SciPy's way: the Gaussian's weights (`_gaussian_kernel1d`, with NumPy's pairwise sum for the normalization), where the kernel sits (`convolve`'s flip and origin), and which weights are left out. Besides the specialization constants, a dispatch gets 16 bytes of push constants: the width, the height and `cval`. 16 bytes keeps a batch at its full 256 dispatches. The runtime counts every dispatch of a batch at the largest block's size, within 4096 bytes, so 32 would halve it. A `GPU::SFloat` kernel is bound as the weights buffer as it is, with no copy and no read; the shader flips it for `convolve` and finds the weights to leave out from their bits.
 
 The weights and the tables are kept in eight buffers, by their content. A buffer that dispatches may still read is never written again: one that falls out is released, and the runtime frees it once they have run.
 
 ### `zoom` reads a table
 
-Zooming is separable as well: which input rows an output row reads, and with which weights, does not depend on the column. The host works out, for each output row and each output column, the two input indices and their weights, the way SciPy's `NI_ZoomShift` does in float64: the coordinate `k (n − 1) / (m − 1)`, or `(k + ½) n / m − ½` with `grid_mode`, `map_coordinate` for the mode, and the indices the spline takes at the edges. [shader/zoom.comp](shader/zoom.comp) reads two entries of that table and one or four pixels. The pixels chosen are SciPy's on every device, however it rounds float32, and `order: 0` copies SciPy's values exactly. The table of a 640 × 480 output is 4,488 words, 18 kB.
+Zooming is separable as well: which input rows an output row reads, and with which weights, does not depend on the column. The host works out, for each output row and each output column, the two input indices and their weights, the way SciPy's `NI_ZoomShift` does in float64: the coordinate `k (n − 1) / (m − 1)`, or `(k + ½) n / m − ½` with `grid_mode`, `map_coordinate` for the mode, and the indices the spline takes at the edges. [shader/zoom.comp](shader/zoom.comp) reads two entries of that table and one or four pixels. The pixels chosen are SciPy's on every device, however it rounds float32, and `order: 0` copies SciPy's values exactly. The order is a specialization constant, and each invocation makes 4 pixels of a column, with one entry of the columns' table between them. The table of a 640 × 480 output is 4,480 words, 18 kB.
 
 On a 640 × 480 frame, after a second of warm-up ([tools/bench_ndimage.rb](tools/bench_ndimage.rb); the median of 50 calls, GPU time from `GPU.profile`'s timestamps, and the wall time of the call and its `GPU.sync`):
 
 | | GPU, Apple M6 | wall, Apple M6 |
 |---|---|---|
-| `gaussian_filter(frame, 1.0)`, two dispatches | 74 µs | 0.20 ms |
-| `gaussian_filter(frame, 2.0)` | 126 µs | 0.26 ms |
-| `gaussian_filter(frame, 4.0)` | 233 µs | 0.38 ms |
-| `zoom(frame, 0.5, order: 1)` | 11 µs | 0.13 ms |
-| `zoom(frame, 2, order: 1)`, 1280 × 960 | 35 µs | 0.25 ms |
-| `correlate(frame, 3x3)` | 40 µs | 0.17 ms |
-| `convolve(frame, 5x5)`, an Array or a `GPU::SFloat` | 92 µs | 0.24 ms |
+| `gaussian_filter(frame, 1.0)`, two dispatches | 31 µs | 0.14 ms |
+| `gaussian_filter(frame, 2.0)` | 45 µs | 0.15 ms |
+| `gaussian_filter(frame, 4.0)` | 72 µs | 0.18 ms |
+| `zoom(frame, 0.5, order: 1)` | 10 µs | 0.14 ms |
+| `zoom(frame, 2, order: 1)`, 1280 × 960 | 31 µs | 0.22 ms |
+| `correlate(frame, 3x3)` | 20 µs | 0.11 ms |
+| `convolve(frame, 5x5)`, an Array or a `GPU::SFloat` | 44 µs | 0.15 ms |
 
-On the M6 a filter takes about 4 µs per tap of its kernel on such a frame (for `gaussian_filter`, the taps of both passes). Without the warm-up the first calls took three times as long: the GPU runs slowly until it has been busy for a while.
+On the M6, `gaussian_filter` takes about 16 µs plus 0.9 µs per tap of its two passes on such a frame. The first version took 4 µs per tap, at 74, 126 and 233 µs for the three sigmas. Without the warm-up the first calls took three times as long: the GPU runs slowly until it has been busy for a while. The first call with new constants also compiles a pipeline.
 
 ### The C is a core and a binding
 
@@ -275,7 +297,7 @@ python3 tools/check_png.py --sips    # also decodes each file with macOS's Image
 
 [tools/check_png.py](tools/check_png.py) makes each image's pixels from the same formula as the test script. With `--matplotlib` (in a virtual environment that has matplotlib) it takes viridis from matplotlib instead of from this gem's table. After a change to the encoder, `mruby test/image_test.rb --write-references` writes the files again; check them with the script before committing them.
 
-`gaussian_filter`, `zoom`, `correlate` and `convolve` are compared with SciPy's results in [test/fixtures/ndimage.txt](test/fixtures/ndimage.txt): 115 cases, with images of 1 × 1 up to wider than a workgroup, every mode, kernels larger than the image, and NaN, infinities and -0.0 among the values. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes that file in a virtual environment with SciPy, and also writes random cases, for a longer run on a device that is not committed:
+`gaussian_filter`, `zoom`, `correlate` and `convolve` are compared with SciPy's results in [test/fixtures/ndimage.txt](test/fixtures/ndimage.txt): 123 cases. They have images of 1 × 1 up to wider than a workgroup, every mode, kernels larger than the image and kernels of more than 64 weights, and NaN, infinities and -0.0 among the values. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes that file in a virtual environment with SciPy. It also writes random cases, which are not committed, for a longer run on a device:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install scipy
@@ -283,6 +305,8 @@ python3 -m venv .venv && .venv/bin/pip install scipy
 .venv/bin/python tools/ndimage_fixtures.py --random 500 /tmp/r.txt   # 500 random cases
 /path/to/mruby test/image_test.rb --ndimage /tmp/r.txt
 ```
+
+Run the random cases with mruby 4.0.0. mruby 3.4.0 reads some decimal numbers a little off: `2.7` becomes 2.6999999999999993. A zoom of 65 pixels by 2.7 then gives 175 pixels where SciPy gives 176.
 
 ### Changing a shader
 

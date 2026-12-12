@@ -254,6 +254,19 @@ def committed(wr):
     correlate(wr, 6, 6, 138, [], k33, mode="grid-wrap", convolve=True)
     correlate(wr, 6, 6, 139, [], k33, mode="grid-mirror", origin=[1, -1])
 
+    # ---- kernels of more than 64 weights, whose taps the shaders loop over ----
+    gaussian(wr, 8, 40, 140, [], 9.0)                                 # 73 taps, more than the image is tall
+    gaussian(wr, 8, 40, 141, [], [9.0, 0.0], mode="constant", cval=1.5)
+    gaussian(wr, 8, 40, 142, [], [0.0, 9.0], mode="mirror", order=[0, 1])
+    k99 = [[((i * 9 + j) * 5) % 11 - 5.0 for j in range(9)] for i in range(9)]   # zeros too
+    correlate(wr, 10, 12, 143, [], k99, mode="wrap", origin=[1, -2])
+    correlate(wr, 10, 12, 144, [(30, "inf")], k99, convolve=True, mode="nearest", source="gpu")
+    k1x70 = [[(j * 7) % 13 - 6.0 for j in range(70)]]
+    correlate(wr, 3, 90, 145, [], k1x70, mode="reflect")
+    correlate(wr, 3, 40, 146, [], k1x70, convolve=True, mode="constant", cval=-1.0)   # wider than the image
+    k70x1 = [[(j * 7) % 13 - 6.0] for j in range(70)]
+    correlate(wr, 75, 5, 147, [], k70x1, mode="mirror", origin=[3, 0])
+
 
 def random_cases(wr, count, rng):
     sizes = [1, 2, 3, 4, 5, 7, 8, 16, 31, 63, 64, 65, 100, 127, 129, 200]
@@ -270,7 +283,7 @@ def random_cases(wr, count, rng):
             specials = sorted(dict(specials).items())
         kind = rng.choice(["gaussian", "gaussian", "zoom", "zoom", "correlate", "convolve"])
         if kind == "gaussian":
-            sigma = [rng.choice([0.0, 0.3, 0.7, 1.0, 1.5, 2.5, 4.0, 7.0]) for _ in range(2)]
+            sigma = [rng.choice([0.0, 0.3, 0.7, 1.0, 1.5, 2.5, 4.0, 7.0, 9.0]) for _ in range(2)]
             order = [rng.choice([0, 0, 0, 1, 2]) for _ in range(2)]
             mode = [rng.choice(FILTER_MODES) for _ in range(2)]
             gaussian(wr, h, w, seed, specials, sigma, order=order, mode=mode,
@@ -284,11 +297,17 @@ def random_cases(wr, count, rng):
             zoom(wr, h, w, seed, specials, z, rng.choice([0, 1]), mode=rng.choice(ZOOM_MODES),
                  cval=rng.choice([0.0, 2.5]), grid_mode=rng.random() < 0.4)
         else:
-            kh, kw = rng.randint(1, 7), rng.randint(1, 7)
+            kh, kw = rng.randint(1, 9), rng.randint(1, 9)
             k = [[rng.choice([0.0, 1.0, -1.0, 0.5, 2.0, -0.25, 1.75]) for _ in range(kw)] for _ in range(kh)]
             origin = [rng.randint(-(kh // 2), (kh - 1) // 2), rng.randint(-(kw // 2), (kw - 1) // 2)]
+            mode = rng.choice(FILTER_MODES)
+            # SciPy's correlate in reflect mode reads outside the row for a
+            # tap 4n or more pixels before an axis of n (README.md, "Where
+            # this differs from SciPy"); a kernel of more than 4n reaches it.
+            if mode == "reflect" and ((h > 1 and kh > 4 * h) or (w > 1 and kw > 4 * w)):
+                mode = "mirror"
             correlate(wr, h, w, seed, specials, k, convolve=(kind == "convolve"),
-                      mode=rng.choice(FILTER_MODES), cval=rng.choice([0.0, 1.5]), origin=origin,
+                      mode=mode, cval=rng.choice([0.0, 1.5]), origin=origin,
                       source=rng.choice(["array", "gpu"]))
 
 

@@ -9,6 +9,11 @@
  *
  * Repeated calls stay cheap (README.md, "Design"):
  *
+ *  - Each pass runs a shader specialized for it: its mode, its flags and
+ *    its kernel's extents are written into a copy of the shader's SPIR-V
+ *    (gpu_img_spirv_specialize), and the pipeline is kept, in PIPE_SLOTS,
+ *    for the next call with the same constants. One that falls out is
+ *    released, which destroys it after the dispatches that use it.
  *  - The weights and the tables are kept by content, in CONST_SLOTS buffers:
  *    a call with the arguments of a recent one uploads nothing. A kept
  *    buffer is never written again, because dispatches still waiting in the
@@ -24,11 +29,33 @@
  */
 #include "image_internal.h"
 #include "gpu_image_core.h"
-#include "shader/correlate_spv.h"
+#include "shader/filter_y_spv.h"
+#include "shader/filter_x_spv.h"
 #include "shader/zoom_spv.h"
 #include <string.h>
 
 #define CONST_SLOTS 8
+#define PIPE_SLOTS 32
+
+/* The shaders, by gpu_img_shader. Each has the source, the destination and
+ * a third storage buffer (the weights or the table), and 16 bytes of push
+ * constants. */
+static const struct {
+  const uint32_t *spv;
+  size_t          size;    /* bytes */
+  const char     *label;
+} shaders[] = {
+  { image_filter_y_spv, sizeof(image_filter_y_spv), "filter_y" },
+  { image_filter_x_spv, sizeof(image_filter_x_spv), "filter_x" },
+  { image_zoom_spv, sizeof(image_zoom_spv), "zoom" },
+};
+
+typedef struct {
+  gpu_rt_pipeline *pipe;
+  uint32_t         shader;
+  uint32_t         spec[GPU_IMG_MAX_SPEC];
+  uint64_t         used;   /* when a call last took it */
+} pipe_slot;
 
 typedef struct {
   gpu_rt_buffer *buf;
@@ -41,8 +68,8 @@ typedef struct {
 
 /* Like mruby-gpu-narray's pipelines, these belong to the one device of the
  * process. The gem's final gives them back. */
-static gpu_rt_pipeline *correlate_pipe;
-static gpu_rt_pipeline *zoom_pipe;
+static pipe_slot        pipes[PIPE_SLOTS];
+static uint64_t         pipe_clock;
 static const_slot       consts[CONST_SLOTS];
 static uint64_t         const_clock;
 static gpu_rt_buffer   *temp_buf;     /* gaussian_filter's intermediate image */
@@ -59,10 +86,10 @@ void image_ndimage_final(mrb_state *mrb) {
   if (temp_buf) gpu_rt_buffer_release(mrb, temp_buf);
   temp_buf = NULL;
   temp_count = 0;
-  gpu_rt_pipeline_release(mrb, correlate_pipe);   /* NULL is ignored */
-  gpu_rt_pipeline_release(mrb, zoom_pipe);
-  correlate_pipe = NULL;
-  zoom_pipe = NULL;
+  for (int i = 0; i < PIPE_SLOTS; i++) {
+    gpu_rt_pipeline_release(mrb, pipes[i].pipe);   /* NULL is ignored */
+  }
+  memset(pipes, 0, sizeof(pipes));
 }
 
 /* ---- Buffers ---- */
@@ -172,31 +199,6 @@ static mrb_value new_image(mrb_state *mrb, gpu_rt_context *ctx, uint32_t height,
   return gpu_rt_buffer_wrap(mrb, sfloat, *out);
 }
 
-/* ---- Dispatches ---- */
-
-static void correlate_dispatch(mrb_state *mrb, gpu_rt_context *ctx, gpu_rt_buffer *src,
-                               gpu_rt_buffer *dst, gpu_rt_buffer *weights, const gpu_img_filter *pc,
-                               const uint32_t groups[2], const char *label) {
-  gpu_rt_buffer *bufs[3] = { src, dst, weights };
-  if (!correlate_pipe) {
-    gpu_rt_layout layout = { .storage_buffers = 3, .push_constant_size = sizeof(gpu_img_filter) };
-    correlate_pipe = gpu_rt_pipeline_create(mrb, ctx, image_correlate_spv, sizeof(image_correlate_spv),
-                                            &layout, "correlate", NULL);
-  }
-  {
-    gpu_rt_dispatch_desc d = {
-      .pipeline = correlate_pipe,
-      .buffers = bufs, .buffer_count = 3,
-      .push_constants = pc, .push_constant_size = sizeof(*pc),
-      .groups = { groups[0], groups[1] },   /* the shader takes the height from groups[1] */
-      .label = label,
-    };
-    gpu_rt_dispatch(mrb, &d);
-  }
-}
-
-/* ---- Arguments ---- */
-
 /* Raise the core's last error, as the exception of its kind. */
 static mrb_noreturn void core_raise(mrb_state *mrb, const char *fn) {
   struct RClass *cls = gpu_img_last_error_kind() == GPU_IMG_SHAPE
@@ -204,6 +206,72 @@ static mrb_noreturn void core_raise(mrb_state *mrb, const char *fn) {
                          : E_ARGUMENT_ERROR;
   mrb_raisef(mrb, cls, "%s: %s", fn, gpu_img_last_error_message());
 }
+
+/* ---- Dispatches ---- */
+
+/* The pipeline of a pass: a kept one of the same shader with the same
+ * constants, or a new one in the slot used longest ago. A call takes at
+ * most two, one after the other, and records the dispatch of each before
+ * it takes the next, so taking the second never loses the first. */
+static gpu_rt_pipeline *pass_pipeline(mrb_state *mrb, gpu_rt_context *ctx, const gpu_img_pass *pass,
+                                      const char *fn) {
+  pipe_slot *slot = NULL;
+
+  for (int i = 0; i < PIPE_SLOTS; i++) {
+    pipe_slot *s = &pipes[i];
+    if (s->pipe && s->shader == pass->shader && memcmp(s->spec, pass->spec, sizeof(s->spec)) == 0) {
+      s->used = ++pipe_clock;
+      return s->pipe;
+    }
+  }
+  for (int i = 0; i < PIPE_SLOTS && !slot; i++) {
+    if (!pipes[i].pipe) slot = &pipes[i];
+  }
+  if (!slot) {
+    slot = &pipes[0];
+    for (int i = 1; i < PIPE_SLOTS; i++) {
+      if (pipes[i].used < slot->used) slot = &pipes[i];
+    }
+    gpu_rt_pipeline_release(mrb, slot->pipe);
+    slot->pipe = NULL;
+  }
+
+  /* The SPIR-V with the pass's constants as their defaults: C API 0.1 takes
+   * no specialization, and a driver reads the defaults as the values. If
+   * anything raises, the slot stays empty. */
+  {
+    const size_t size = shaders[pass->shader].size;
+    uint32_t *words = (uint32_t *)scratch(mrb, size);
+    const gpu_rt_layout layout = { .storage_buffers = 3, .push_constant_size = sizeof(pass->push) };
+    memcpy(words, shaders[pass->shader].spv, size);
+    if (gpu_img_spirv_specialize(words, size / sizeof(uint32_t), pass->spec, pass->spec_count) < 0) {
+      core_raise(mrb, fn);
+    }
+    slot->pipe = gpu_rt_pipeline_create(mrb, ctx, words, size, &layout, shaders[pass->shader].label, NULL);
+  }
+  slot->shader = pass->shader;
+  memcpy(slot->spec, pass->spec, sizeof(slot->spec));
+  slot->used = ++pipe_clock;
+  return slot->pipe;
+}
+
+/* Record a pass: from `src` into `dst`, with `third` (the weights or the
+ * table) as the third buffer. */
+static void pass_dispatch(mrb_state *mrb, gpu_rt_context *ctx, const gpu_img_pass *pass,
+                          gpu_rt_buffer *src, gpu_rt_buffer *dst, gpu_rt_buffer *third,
+                          const char *label, const char *fn) {
+  gpu_rt_buffer *bufs[3] = { src, dst, third };
+  gpu_rt_dispatch_desc d = {
+    .pipeline = pass_pipeline(mrb, ctx, pass, fn),
+    .buffers = bufs, .buffer_count = 3,
+    .push_constants = pass->push, .push_constant_size = sizeof(pass->push),
+    .groups = { pass->groups[0], pass->groups[1] },
+    .label = label,
+  };
+  gpu_rt_dispatch(mrb, &d);
+}
+
+/* ---- Arguments ---- */
 
 /* The image: a two-dimensional GPU::SFloat. Another dtype gets a hint. */
 static gpu_rt_buffer *image_arg(mrb_state *mrb, mrb_value obj, const char *fn) {
@@ -287,10 +355,10 @@ mrb_value image_gaussian_filter(mrb_state *mrb, mrb_value self) {
   const mrb_kwargs kw = { 5, 0, kw_names, kw_values, NULL };
   gpu_rt_context *ctx;
   gpu_rt_buffer *src, *dst, *weights[2] = { NULL, NULL };
-  uint32_t shape[GPU_RT_MAX_DIMS], groups[2];
+  uint32_t shape[GPU_RT_MAX_DIMS];
   uint32_t *words[2] = { NULL, NULL };
   long count[2] = { 0, 0 };
-  gpu_img_filter pc[2];
+  gpu_img_pass pass[2];
   double sigma[2], cval = 0.0, truncate = 4.0;
   long order[2], mode[2], radius_arg[2], radius[2], filtered[2];
   size_t n;
@@ -328,12 +396,11 @@ mrb_value image_gaussian_filter(mrb_state *mrb, mrb_value self) {
   if (n > 0) {
     gpu_rt_device_info info;
     gpu_rt_context_info(mrb, ctx, &info);
-    if (gpu_img_grid(shape[0], shape[1], info.max_workgroups, groups) < 0) core_raise(mrb, fn);
 
     /* Everything that can fail on the host, before anything is made. */
     if (!filtered[0] && !filtered[1]) {
       words[0] = (uint32_t *)scratch(mrb, sizeof(uint32_t));
-      count[0] = gpu_img_copy_pass(shape[1], &pc[0], words[0]);
+      count[0] = gpu_img_copy_pass(shape[0], shape[1], info.max_workgroups, &pass[0], words[0]);
       if (count[0] < 0) core_raise(mrb, fn);
     }
     for (int ax = 0; ax < 2; ax++) {
@@ -342,8 +409,8 @@ mrb_value image_gaussian_filter(mrb_state *mrb, mrb_value self) {
       if (!filtered[ax]) continue;
       tmp = (double *)scratch(mrb, taps * sizeof(double));
       words[ax] = (uint32_t *)scratch(mrb, taps * sizeof(uint32_t));
-      count[ax] = gpu_img_gaussian_pass(shape[1], ax, sigma[ax], order[ax], radius[ax], mode[ax],
-                                        cval, &pc[ax], tmp, words[ax]);
+      count[ax] = gpu_img_gaussian_pass(shape[0], shape[1], ax, sigma[ax], order[ax], radius[ax],
+                                        mode[ax], cval, info.max_workgroups, &pass[ax], tmp, words[ax]);
       if (count[ax] < 0) core_raise(mrb, fn);
     }
   }
@@ -357,15 +424,15 @@ mrb_value image_gaussian_filter(mrb_state *mrb, mrb_value self) {
   if (filtered[0] && filtered[1]) {
     gpu_rt_buffer *mid = temp_buffer(mrb, ctx, n);
     /* As SciPy: axis 0 into a float32 image, then axis 1 of that. */
-    correlate_dispatch(mrb, ctx, src, mid, weights[0], &pc[0], groups, labels[0]);
-    correlate_dispatch(mrb, ctx, mid, dst, weights[1], &pc[1], groups, labels[1]);
+    pass_dispatch(mrb, ctx, &pass[0], src, mid, weights[0], labels[0], fn);
+    pass_dispatch(mrb, ctx, &pass[1], mid, dst, weights[1], labels[1], fn);
   }
   else if (filtered[0] || filtered[1]) {
     int ax = filtered[0] ? 0 : 1;
-    correlate_dispatch(mrb, ctx, src, dst, weights[ax], &pc[ax], groups, labels[ax]);
+    pass_dispatch(mrb, ctx, &pass[ax], src, dst, weights[ax], labels[ax], fn);
   }
   else {
-    correlate_dispatch(mrb, ctx, src, dst, weights[0], &pc[0], groups, "gaussian_copy");
+    pass_dispatch(mrb, ctx, &pass[0], src, dst, weights[0], "gaussian_copy", fn);
   }
   return result;
 }
@@ -382,9 +449,9 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
   const mrb_kwargs kw = { 3, 0, kw_names, kw_values, NULL };
   gpu_rt_context *ctx;
   gpu_rt_buffer *src, *dst, *wbuf = NULL;
-  uint32_t shape[GPU_RT_MAX_DIMS], groups[2];
+  uint32_t shape[GPU_RT_MAX_DIMS];
   uint32_t *words = NULL;
-  gpu_img_filter pc;
+  gpu_img_pass pass;
   double cval = 0.0;
   long mode = GPU_IMG_MODE_REFLECT, origin[2] = { 0, 0 }, kh, kw_;
   size_t n;
@@ -410,7 +477,7 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
     gpu_rt_buffer_shape(mrb, wbuf, wshape);
     kh = (long)wshape[0];
     kw_ = (long)wshape[1];
-    if (gpu_img_correlate_pass(1, kh, kw_, origin[0], origin[1], convolve, mode, cval, &pc) < 0) {
+    if (gpu_img_correlate_pass(1, 1, kh, kw_, origin[0], origin[1], convolve, mode, cval, 1, &pass) < 0) {
       core_raise(mrb, fn);
     }
   }
@@ -425,7 +492,7 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
     }
     kw_ = (long)RARRAY_LEN(row0);
     /* The extents and the origins, before the numbers are read. */
-    if (gpu_img_correlate_pass(1, kh, kw_, origin[0], origin[1], convolve, mode, cval, &pc) < 0) {
+    if (gpu_img_correlate_pass(1, 1, kh, kw_, origin[0], origin[1], convolve, mode, cval, 1, &pass) < 0) {
       core_raise(mrb, fn);
     }
     w = (double *)scratch(mrb, (size_t)kh * (size_t)kw_ * sizeof(double));
@@ -454,8 +521,8 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
   if (n > 0) {
     gpu_rt_device_info info;
     gpu_rt_context_info(mrb, ctx, &info);
-    if (gpu_img_grid(shape[0], shape[1], info.max_workgroups, groups) < 0 ||
-        gpu_img_correlate_pass(shape[1], kh, kw_, origin[0], origin[1], convolve, mode, cval, &pc) < 0) {
+    if (gpu_img_correlate_pass(shape[0], shape[1], kh, kw_, origin[0], origin[1], convolve, mode, cval,
+                               info.max_workgroups, &pass) < 0) {
       core_raise(mrb, fn);
     }
   }
@@ -463,7 +530,7 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
   result = new_image(mrb, ctx, shape[0], shape[1], &dst);
   if (n == 0) return result;
   if (words) wbuf = const_buffer(mrb, ctx, words, (size_t)kh * (size_t)kw_);
-  correlate_dispatch(mrb, ctx, src, dst, wbuf, &pc, groups, fn);
+  pass_dispatch(mrb, ctx, &pass, src, dst, wbuf, fn, fn);
   return result;
 }
 
@@ -492,8 +559,9 @@ mrb_value image_zoom(mrb_state *mrb, mrb_value self) {
   const mrb_kwargs kw = { 4, 0, kw_names, kw_values, NULL };
   gpu_rt_context *ctx;
   gpu_rt_buffer *src, *dst;
-  uint32_t shape[GPU_RT_MAX_DIMS], groups[2];
+  uint32_t shape[GPU_RT_MAX_DIMS];
   uint32_t *words = NULL;
+  gpu_img_pass pass;
   double cval = 0.0;
   long order = 3, mode = GPU_IMG_MODE_CONSTANT, grid_mode = 0, out[2], count = 0;
   size_t n;
@@ -527,32 +595,14 @@ mrb_value image_zoom(mrb_state *mrb, mrb_value self) {
   if (n > 0) {
     gpu_rt_device_info info;
     gpu_rt_context_info(mrb, ctx, &info);
-    if (gpu_img_grid(out[0], out[1], info.max_workgroups, groups) < 0) core_raise(mrb, fn);
-    words = (uint32_t *)scratch(mrb, ((size_t)GPU_IMG_ZOOM_ROWS + 4 * ((size_t)out[0] + (size_t)out[1])) *
-                                         sizeof(uint32_t));
-    count = gpu_img_zoom_table(shape[0], shape[1], out[0], out[1], order, mode, grid_mode, cval, words);
+    words = (uint32_t *)scratch(mrb, 4 * ((size_t)out[0] + (size_t)out[1]) * sizeof(uint32_t));
+    count = gpu_img_zoom_pass(shape[0], shape[1], out[0], out[1], order, mode, grid_mode, cval,
+                              info.max_workgroups, &pass, words);
     if (count < 0) core_raise(mrb, fn);
   }
 
   result = new_image(mrb, ctx, (uint32_t)out[0], (uint32_t)out[1], &dst);
   if (n == 0) return result;
-  {
-    gpu_rt_buffer *table = const_buffer(mrb, ctx, words, (size_t)count);
-    gpu_rt_buffer *bufs[3] = { src, dst, table };
-    if (!zoom_pipe) {
-      gpu_rt_layout layout = { .storage_buffers = 3 };
-      zoom_pipe = gpu_rt_pipeline_create(mrb, ctx, image_zoom_spv, sizeof(image_zoom_spv), &layout,
-                                         "zoom", NULL);
-    }
-    {
-      gpu_rt_dispatch_desc d = {
-        .pipeline = zoom_pipe,
-        .buffers = bufs, .buffer_count = 3,
-        .groups = { groups[0], groups[1] },
-        .label = "zoom",
-      };
-      gpu_rt_dispatch(mrb, &d);
-    }
-  }
+  pass_dispatch(mrb, ctx, &pass, src, dst, const_buffer(mrb, ctx, words, (size_t)count), fn, fn);
   return result;
 }

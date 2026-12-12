@@ -1,0 +1,114 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+
+// filter_y: each output pixel is the sum of a kernel's weights times the
+// input pixels under it, and each invocation makes ROWS pixels of a column,
+// one below the other.
+//
+// It serves gaussian_filter's pass down the columns (a kernel of one
+// column), correlate and convolve with a kernel of more than one row, and
+// the copy gaussian_filter makes when no axis is filtered. filter_x.comp
+// does a kernel of one row. src/core/ndimage.c decides everything SciPy
+// decides: the weights, where the kernel sits, and the mode.
+//
+// The ROWS pixels of an invocation read KH + ROWS - 1 rows of the input
+// between them, where one pixel at a time would read KH * ROWS: the window
+// slides down the column. The 64 invocations of a workgroup are 64
+// neighbouring columns, so each read of a row is 64 neighbouring floats.
+//
+// The sum is in float32. SciPy sums in float64 and rounds once at the end,
+// so the results differ by the rounding of the sum (README.md, "Tolerance").
+
+layout(local_size_x = 64) in;
+
+// The specialization constants: src/core/gpu_image_core.h, "Passes". The
+// values here are only defaults.
+layout(constant_id = 0) const uint MODE = 2u;
+layout(constant_id = 1) const uint FLAGS = 0u;
+layout(constant_id = 2) const int KH = 1;       // the kernel's rows
+layout(constant_id = 3) const int KW = 1;       // and columns
+layout(constant_id = 4) const int LEFT_Y = 0;   // tap (ky, kx) of output (y, x) reads
+layout(constant_id = 5) const int LEFT_X = 0;   // input (y + ky - LEFT_Y, x + kx - LEFT_X)
+layout(constant_id = 6) const int ROWS = 1;     // 1 to 8
+
+layout(set = 0, binding = 0) readonly  buffer Src     { float src[]; };    // [height, width]
+layout(set = 0, binding = 1) writeonly buffer Dst     { float dst[]; };    // [height, width]
+layout(set = 0, binding = 2) readonly  buffer Weights { uint weights[]; }; // [KH, KW], float32 bits
+
+layout(push_constant) uniform PushConstants {
+    int width;
+    int height;
+    uint cval;   // float32 bits
+    uint unused;
+} pc;
+
+const int TAPS = KH * KW;
+const bool SKIPPED = (FLAGS & 1u) != 0u;
+const bool FLIPPED = (FLAGS & 2u) != 0u;
+
+#include "filter_common.glsl"
+
+const bool COPYING = (FLAGS & COPY) != 0u;
+const bool GENERAL_ROWS = (FLAGS & GENERAL_Y) != 0u;
+const bool GENERAL_COLUMNS = (FLAGS & GENERAL_X) != 0u;
+const bool LOOPED = (FLAGS & LOOP) != 0u;
+
+float acc[8];   // the sums of the ROWS pixels
+
+// Input pixel (sy, sx), or what the mode reads there.
+float pixel(int sy, int sx) {
+    float v = src[fold(sy, pc.height, MODE, GENERAL_ROWS) * pc.width +
+                  fold(sx, pc.width, MODE, GENERAL_COLUMNS)];
+    if (MODE == CONSTANT) {
+        v = (outside(sy, pc.height) || outside(sx, pc.width)) ? uintBitsToFloat(pc.cval) : v;
+    }
+    return v;
+}
+
+// v is in row j of the window and column kx of the kernel: it is under tap
+// (j - r, kx) of pixel r. Each pixel adds its taps in the kernel's order.
+void add(int j, int kx, float v) {
+    [[unroll]] for (int r = 0; r < ROWS; r++) {
+        int ky = j - r;
+        if (ky >= 0 && ky < KH) {
+            acc[r] += tap(ky * KW + kx, v);
+        }
+    }
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y0 = int(gl_WorkGroupID.y) * ROWS;
+    // The invocations past the last column compute the last one, and store
+    // nothing: no invocation leaves early, so every branch stays uniform.
+    int xc = min(x, pc.width - 1);
+
+    [[unroll]] for (int r = 0; r < 8; r++) {
+        acc[r] = 0.0;
+    }
+    if (COPYING) {
+        [[unroll]] for (int r = 0; r < ROWS; r++) {
+            acc[r] = src[min(y0 + r, pc.height - 1) * pc.width + xc];
+        }
+    } else if (LOOPED) {
+        [[dont_unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {
+            [[dont_unroll]] for (int kx = 0; kx < KW; kx++) {
+                add(j, kx, pixel(y0 + j - LEFT_Y, xc + kx - LEFT_X));
+            }
+        }
+    } else {
+        [[unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {
+            [[unroll]] for (int kx = 0; kx < KW; kx++) {
+                add(j, kx, pixel(y0 + j - LEFT_Y, xc + kx - LEFT_X));
+            }
+        }
+    }
+
+    [[unroll]] for (int r = 0; r < ROWS; r++) {
+        int y = y0 + r;
+        if (x < pc.width && y < pc.height) {
+            dst[y * pc.width + x] = finish(acc[r]);
+        }
+    }
+}

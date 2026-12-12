@@ -13,6 +13,14 @@
 #endif
 
 #include "gpu_image_core.h"
+
+/* The shaders keep the sums of at most 8 pixels. */
+#if GPU_IMG_FILTER_Y_ROWS < 1 || GPU_IMG_FILTER_Y_ROWS > 8 || GPU_IMG_FILTER_2D_ROWS < 1 || \
+    GPU_IMG_FILTER_2D_ROWS > 8 || GPU_IMG_FILTER_X_COLS < 1 || GPU_IMG_FILTER_X_COLS > 8 || \
+    GPU_IMG_ZOOM_Y_ROWS < 1 || GPU_IMG_ZOOM_Y_ROWS > 8 || GPU_IMG_COPY_ROWS < 1 || GPU_IMG_COPY_ROWS > 8
+#error "an invocation makes 1 to 8 pixels"
+#endif
+
 #include <float.h>
 #include <math.h>
 #include <stdarg.h>
@@ -154,9 +162,63 @@ const char *gpu_img_mode_name(long mode) {
   return mode >= 0 && mode <= GPU_IMG_MODE_GRID_CONSTANT ? names[mode] : "unknown";
 }
 
-/* ---- The grid ---- */
+/* ---- SPIR-V ---- */
 
-long gpu_img_grid(long height, long width, uint32_t max_groups_x, uint32_t groups[2]) {
+#define SPV_MAGIC 0x07230203u
+#define SPV_HEADER_WORDS 5
+#define SPV_OP_SPEC_CONSTANT_TRUE 48
+#define SPV_OP_SPEC_CONSTANT_OP 52
+#define SPV_OP_SPEC_CONSTANT 50
+#define SPV_OP_DECORATE 71
+#define SPV_DECORATION_SPEC_ID 1
+
+long gpu_img_spirv_specialize(uint32_t *words, size_t size, const uint32_t *values, uint32_t count) {
+  uint32_t target[GPU_IMG_MAX_SPEC] = { 0 };   /* the result id of each constant */
+  uint32_t done = 0;
+
+  if (count > GPU_IMG_MAX_SPEC) {
+    return gpu_img_fail(GPU_IMG_ARGUMENT, "at most %d specialization constants, got %u", GPU_IMG_MAX_SPEC,
+                        (unsigned)count);
+  }
+  if (size < SPV_HEADER_WORDS || words[0] != SPV_MAGIC) {
+    return gpu_img_fail(GPU_IMG_ARGUMENT, "not a SPIR-V module");
+  }
+  /* OpDecorate %target SpecId <id> names the constants; the OpSpecConstant
+   * that defines %target holds the default value, in its fourth word. */
+  for (int pass = 0; pass < 2; pass++) {
+    for (size_t i = SPV_HEADER_WORDS; i < size;) {
+      const uint32_t len = words[i] >> 16, op = words[i] & 0xffffu;
+      if (len == 0 || len > size - i) return gpu_img_fail(GPU_IMG_ARGUMENT, "a malformed SPIR-V module");
+      if (pass == 0 && op == SPV_OP_DECORATE && len == 4 && words[i + 2] == SPV_DECORATION_SPEC_ID &&
+          words[i + 3] < count) {
+        target[words[i + 3]] = words[i + 1];
+      }
+      if (pass == 1 && op >= SPV_OP_SPEC_CONSTANT_TRUE && op < SPV_OP_SPEC_CONSTANT_OP && len >= 3) {
+        for (uint32_t c = 0; c < count; c++) {
+          if (target[c] == 0 || words[i + 2] != target[c]) continue;
+          /* A 32-bit integer only: no boolean, and nothing wider. */
+          if (op != SPV_OP_SPEC_CONSTANT || len != 4) {
+            return gpu_img_fail(GPU_IMG_ARGUMENT, "specialization constant %u is not a 32-bit integer",
+                                (unsigned)c);
+          }
+          words[i + 3] = values[c];
+          done |= 1u << c;
+        }
+      }
+      i += len;
+    }
+  }
+  for (uint32_t c = 0; c < count; c++) {
+    if (!(done & (1u << c))) {
+      return gpu_img_fail(GPU_IMG_ARGUMENT, "the shader has no specialization constant %u", (unsigned)c);
+    }
+  }
+  return 0;
+}
+
+/* ---- The limits of an image ---- */
+
+long gpu_img_size_check(long height, long width, uint32_t max_groups_x) {
   uint64_t gx;
   if (height <= 0 || width <= 0) {
     return gpu_img_fail(GPU_IMG_SHAPE, "no dispatch for an empty image [%ld, %ld]", height, width);
@@ -176,9 +238,16 @@ long gpu_img_grid(long height, long width, uint32_t max_groups_x, uint32_t group
                         "an image may be at most %llu pixels wide on this device, got [%ld, %ld]",
                         (unsigned long long)max_groups_x * GPU_IMG_GROUP_WIDTH, height, width);
   }
-  groups[0] = (uint32_t)gx;
-  groups[1] = (uint32_t)height;
   return 0;
+}
+
+/* Workgroups of GPU_IMG_GROUP_WIDTH invocations, for n invocations. */
+static uint32_t group_count(long n) {
+  return (uint32_t)(((uint64_t)n + GPU_IMG_GROUP_WIDTH - 1) / GPU_IMG_GROUP_WIDTH);
+}
+
+static uint32_t ceil_div(long n, long d) {
+  return (uint32_t)((n + d - 1) / d);
 }
 
 /* ---- gaussian_filter ---- */
@@ -313,13 +382,76 @@ static long weight_bits(double w, long skip, uint32_t *out) {
   return 0;
 }
 
-/* The words of the filter's push constants. */
-static void filter_pc(gpu_img_filter *pc, long width, long kh, long kw, long left_y,
-                      long left_x, uint32_t flags, uint32_t cval) {
-  pc->width_flags = (uint32_t)width | flags << 24;
-  pc->kernel = (uint32_t)kh | (uint32_t)kw << 16;
-  pc->left = (uint32_t)left_y | (uint32_t)left_x << 16;
-  pc->cval = cval;
+/* ---- Filter passes ---- */
+
+/* Whether the taps of a kernel of extent k, whose tap `left` sits on the
+ * pixel, reach so far past an edge of an axis of n pixels that one fold
+ * does not bring them back (fold() in shader/filter_common.glsl). */
+static int needs_general(long n, long k, long left, long mode) {
+  const long before = left, after = k - 1 - left;
+  switch (mode) {
+  case GPU_IMG_MODE_NEAREST:
+  case GPU_IMG_MODE_CONSTANT:
+    return 0;   /* read the nearest pixel, however far */
+  case GPU_IMG_MODE_MIRROR:
+    return before > n - 1 || after > n - 1;   /* period 2n - 2 */
+  default:
+    return before > n || after > n;           /* wrap, period n; reflect, period 2n */
+  }
+}
+
+static void pass_push(gpu_img_pass *pass, long height, long width, uint32_t cval) {
+  pass->push[0] = (uint32_t)width;
+  pass->push[1] = (uint32_t)height;
+  pass->push[2] = cval;
+  pass->push[3] = 0;
+}
+
+/* filter_y.comp: a kernel of kh x kw, or the copy. */
+static void filter_y_pass(gpu_img_pass *pass, long height, long width, long kh, long kw,
+                          long left_y, long left_x, long mode, uint32_t flags, uint32_t cval) {
+  long rows;
+  if (flags & GPU_IMG_FILTER_COPY) rows = GPU_IMG_COPY_ROWS;
+  else if (kw == 1) rows = GPU_IMG_FILTER_Y_ROWS;
+  else if (kh * kw <= 9) rows = GPU_IMG_FILTER_2D_ROWS;
+  else rows = 1;
+  if (needs_general(height, kh, left_y, mode)) flags |= GPU_IMG_FILTER_GENERAL_Y;
+  if (needs_general(width, kw, left_x, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
+  if (kh * kw > GPU_IMG_UNROLL_TAPS) flags |= GPU_IMG_FILTER_LOOP;
+
+  memset(pass, 0, sizeof(*pass));
+  pass->shader = GPU_IMG_SHADER_FILTER_Y;
+  pass->spec_count = GPU_IMG_SPEC_Y_COUNT;
+  pass->spec[GPU_IMG_SPEC_MODE] = (uint32_t)mode;
+  pass->spec[GPU_IMG_SPEC_FLAGS] = flags;
+  pass->spec[GPU_IMG_SPEC_KH] = (uint32_t)kh;
+  pass->spec[GPU_IMG_SPEC_KW] = (uint32_t)kw;
+  pass->spec[GPU_IMG_SPEC_LEFT_Y] = (uint32_t)left_y;
+  pass->spec[GPU_IMG_SPEC_LEFT_X] = (uint32_t)left_x;
+  pass->spec[GPU_IMG_SPEC_ROWS] = (uint32_t)rows;
+  pass_push(pass, height, width, cval);
+  pass->groups[0] = group_count(width);
+  pass->groups[1] = ceil_div(height, rows);
+}
+
+/* filter_x.comp: a kernel of one row of k. */
+static void filter_x_pass(gpu_img_pass *pass, long height, long width, long k, long left,
+                          long mode, uint32_t flags, uint32_t cval) {
+  const long cols = GPU_IMG_FILTER_X_COLS;
+  if (needs_general(width, k, left, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
+  if (k > GPU_IMG_UNROLL_TAPS) flags |= GPU_IMG_FILTER_LOOP;
+
+  memset(pass, 0, sizeof(*pass));
+  pass->shader = GPU_IMG_SHADER_FILTER_X;
+  pass->spec_count = GPU_IMG_SPEC_X_COUNT;
+  pass->spec[GPU_IMG_SPEC_MODE] = (uint32_t)mode;
+  pass->spec[GPU_IMG_SPEC_FLAGS] = flags;
+  pass->spec[GPU_IMG_SPEC_K] = (uint32_t)k;
+  pass->spec[GPU_IMG_SPEC_LEFT] = (uint32_t)left;
+  pass->spec[GPU_IMG_SPEC_COLS] = (uint32_t)cols;
+  pass_push(pass, height, width, cval);
+  pass->groups[0] = group_count(ceil_div(width, cols));
+  pass->groups[1] = (uint32_t)height;
 }
 
 long gpu_img_correlate_weights(const double *w, long count, uint32_t *out) {
@@ -329,17 +461,17 @@ long gpu_img_correlate_weights(const double *w, long count, uint32_t *out) {
   return 0;
 }
 
-long gpu_img_gaussian_pass(long width, long axis, double sigma, long order, long radius,
-                           long mode, double cval, gpu_img_filter *pc, double *scratch,
-                           uint32_t *weights) {
+long gpu_img_gaussian_pass(long height, long width, long axis, double sigma, long order,
+                           long radius, long mode, double cval, uint32_t max_groups_x,
+                           gpu_img_pass *pass, double *scratch, uint32_t *weights) {
   const long n = 2 * radius + 1;
   uint32_t cbits;
 
   if (axis != 0 && axis != 1) {
     return gpu_img_fail(GPU_IMG_ARGUMENT, "axis %ld of a two-dimensional image", axis);
   }
-  if (width_check(width) < 0 || filter_mode_check(mode) < 0 || cval_bits(cval, &cbits) < 0 ||
-      gpu_img_gaussian_weights(sigma, order, radius, scratch) < 0) {
+  if (gpu_img_size_check(height, width, max_groups_x) < 0 || filter_mode_check(mode) < 0 ||
+      cval_bits(cval, &cbits) < 0 || gpu_img_gaussian_weights(sigma, order, radius, scratch) < 0) {
     return -1;
   }
   for (long i = 0; i < n; i++) {
@@ -350,28 +482,33 @@ long gpu_img_gaussian_pass(long width, long axis, double sigma, long order, long
     }
   }
   /* correlate1d with origin 0: tap k of n reads index i + k - n / 2. */
-  if (axis == 0) filter_pc(pc, width, n, 1, radius, 0, (uint32_t)mode, cbits);
-  else filter_pc(pc, width, 1, n, 0, radius, (uint32_t)mode, cbits);
+  if (axis == 0) filter_y_pass(pass, height, width, n, 1, radius, 0, mode, 0, cbits);
+  else filter_x_pass(pass, height, width, n, radius, mode, 0, cbits);
   return n;
 }
 
-long gpu_img_copy_pass(long width, gpu_img_filter *pc, uint32_t *weights) {
-  if (width_check(width) < 0) return -1;
-  filter_pc(pc, width, 1, 1, 0, 0, GPU_IMG_MODE_NEAREST | GPU_IMG_FILTER_COPY, 0);
+long gpu_img_copy_pass(long height, long width, uint32_t max_groups_x, gpu_img_pass *pass,
+                       uint32_t *weights) {
+  if (gpu_img_size_check(height, width, max_groups_x) < 0) return -1;
+  filter_y_pass(pass, height, width, 1, 1, 0, 0, GPU_IMG_MODE_NEAREST, GPU_IMG_FILTER_COPY, 0);
   weights[0] = bits_of(1.0f);
   return 1;
 }
 
 /* ---- correlate and convolve ---- */
 
-long gpu_img_correlate_pass(long width, long kh, long kw, long origin_y, long origin_x,
-                            long convolve, long mode, double cval, gpu_img_filter *pc) {
+long gpu_img_correlate_pass(long height, long width, long kh, long kw, long origin_y,
+                            long origin_x, long convolve, long mode, double cval,
+                            uint32_t max_groups_x, gpu_img_pass *pass) {
   const long extent[2] = { kh, kw };
   const long origin[2] = { origin_y, origin_x };
   long left[2];
   uint32_t cbits, flags;
 
-  if (width_check(width) < 0 || filter_mode_check(mode) < 0 || cval_bits(cval, &cbits) < 0) return -1;
+  if (gpu_img_size_check(height, width, max_groups_x) < 0 || filter_mode_check(mode) < 0 ||
+      cval_bits(cval, &cbits) < 0) {
+    return -1;
+  }
   for (int a = 0; a < 2; a++) {
     const long k = extent[a];
     long o = origin[a];
@@ -396,8 +533,9 @@ long gpu_img_correlate_pass(long width, long kh, long kw, long origin_y, long or
     return gpu_img_fail(GPU_IMG_SHAPE, "a kernel may have at most %ld weights, got [%ld, %ld]",
                         GPU_IMG_MAX_TAPS, kh, kw);
   }
-  flags = (uint32_t)mode | GPU_IMG_FILTER_SKIP | (convolve ? GPU_IMG_FILTER_FLIP : 0u);
-  filter_pc(pc, width, kh, kw, left[0], left[1], flags, cbits);
+  flags = GPU_IMG_FILTER_SKIP | (convolve ? GPU_IMG_FILTER_FLIP : 0u);
+  if (kh == 1 && kw > 1) filter_x_pass(pass, height, width, kw, left[1], mode, flags, cbits);
+  else filter_y_pass(pass, height, width, kh, kw, left[0], left[1], mode, flags, cbits);
   return 0;
 }
 
@@ -585,23 +723,30 @@ long gpu_img_zoom_axis(long in_len, long out_len, long order, long mode, long gr
   return 0;
 }
 
-long gpu_img_zoom_table(long in_h, long in_w, long out_h, long out_w, long order, long mode,
-                        long grid_mode, double cval, uint32_t *words) {
+long gpu_img_zoom_pass(long in_h, long in_w, long out_h, long out_w, long order, long mode,
+                       long grid_mode, double cval, uint32_t max_groups_x, gpu_img_pass *pass,
+                       uint32_t *words) {
+  const long rows = GPU_IMG_ZOOM_Y_ROWS;
   uint32_t cbits;
   if (cval_bits(cval, &cbits) < 0) return -1;
-  if (in_h < 0 || in_w < 0 || out_h < 0 || out_w < 0 ||
-      in_w > INT32_MAX || out_w > INT32_MAX || out_h > INT32_MAX) {
+  if (in_h <= 0 || in_w <= 0 || (uint64_t)in_h * (uint64_t)in_w > (uint64_t)INT32_MAX) {
     return gpu_img_fail(GPU_IMG_SHAPE, "no zoom of [%ld, %ld] to [%ld, %ld]", in_h, in_w, out_h, out_w);
   }
-  memset(words, 0, GPU_IMG_ZOOM_ROWS * sizeof(uint32_t));
-  words[GPU_IMG_ZOOM_IN_WIDTH] = (uint32_t)in_w;
-  words[GPU_IMG_ZOOM_OUT_WIDTH] = (uint32_t)out_w;
-  words[GPU_IMG_ZOOM_OUT_HEIGHT] = (uint32_t)out_h;
-  words[GPU_IMG_ZOOM_ORDER] = (uint32_t)order;
-  words[GPU_IMG_ZOOM_CVAL] = cbits;
-  if (gpu_img_zoom_axis(in_h, out_h, order, mode, grid_mode, words + GPU_IMG_ZOOM_ROWS) < 0 ||
-      gpu_img_zoom_axis(in_w, out_w, order, mode, grid_mode, words + GPU_IMG_ZOOM_ROWS + 4 * out_h) < 0) {
+  if (gpu_img_size_check(out_h, out_w, max_groups_x) < 0 ||
+      gpu_img_zoom_axis(in_h, out_h, order, mode, grid_mode, words) < 0 ||
+      gpu_img_zoom_axis(in_w, out_w, order, mode, grid_mode, words + 4 * out_h) < 0) {
     return -1;
   }
-  return GPU_IMG_ZOOM_ROWS + 4 * (out_h + out_w);
+  memset(pass, 0, sizeof(*pass));
+  pass->shader = GPU_IMG_SHADER_ZOOM;
+  pass->spec_count = GPU_IMG_SPEC_ZOOM_COUNT;
+  pass->spec[GPU_IMG_SPEC_ORDER] = (uint32_t)order;
+  pass->spec[GPU_IMG_SPEC_ZOOM_ROWS] = (uint32_t)rows;
+  pass->push[0] = (uint32_t)in_w;
+  pass->push[1] = (uint32_t)out_w;
+  pass->push[2] = (uint32_t)out_h;
+  pass->push[3] = cbits;
+  pass->groups[0] = group_count(out_w);
+  pass->groups[1] = ceil_div(out_h, rows);
+  return 4 * (out_h + out_w);
 }
