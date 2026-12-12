@@ -142,11 +142,15 @@ static size_t zlib_compress(const uint8_t *data, uint32_t len, match_tables *t, 
         uint32_t dist = pos - at;
         uint32_t n = 0;
         if (dist > WINDOW_SIZE) break;
-        while (n < limit && data[at + n] == data[pos + n]) n++;
-        if (n > best_len) {
-          best_len = n;
-          best_dist = dist;
-          if (n == limit) break;
+        /* Only a longer match counts, and one must agree at best_len, so
+         * that byte is looked at first: most candidates end there. */
+        if (data[at + best_len] == data[pos + best_len]) {
+          while (n < limit && data[at + n] == data[pos + n]) n++;
+          if (n > best_len) {
+            best_len = n;
+            best_dist = dist;
+            if (n == limit) break;
+          }
         }
         cand = t->prev[at & (WINDOW_SIZE - 1)];
         /* An entry of `prev` that a newer position overwrote points forward. */
@@ -342,7 +346,7 @@ static mrb_value encode(mrb_state *mrb, mrb_value img) {
   uint32_t ndim = gpu_rt_buffer_ndim(mrb, buf);
   uint32_t channels;
   size_t row_bytes, len;
-  mrb_value work, out;
+  mrb_value host, work, out;
   const uint8_t *pixels;
 
   gpu_rt_buffer_shape(mrb, buf, shape);
@@ -356,14 +360,19 @@ static mrb_value encode(mrb_state *mrb, mrb_value img) {
     image_shape_error(mrb, buf, "the image", "at most 1 GiB of pixels");
   }
 
-  /* Both areas are Strings, so the GC frees them whatever raises below. */
+  /* The three areas are Strings, so the GC frees them whatever raises below. */
+  host = mrb_str_new_capa(mrb, (mrb_int)(shape[0] * row_bytes));
   work = mrb_str_new_capa(mrb, (mrb_int)png_work_size(shape[0], row_bytes));
   out = mrb_str_new_capa(mrb, (mrb_int)png_encode_bound(shape[0], row_bytes));
 
+  /* Copy the pixels out and unmap at once. The encoder reads every pixel
+   * several times, and reading mapped device memory can be slow. */
   pixels = (const uint8_t *)gpu_rt_buffer_map(mrb, buf);   /* waits for the GPU */
-  len = png_encode(pixels, shape[1], shape[0], channels,
-                   (uint8_t *)RSTRING_PTR(work), (uint8_t *)RSTRING_PTR(out));
+  memcpy(RSTRING_PTR(host), pixels, shape[0] * row_bytes);
   gpu_rt_buffer_unmap(mrb, buf);
+
+  len = png_encode((const uint8_t *)RSTRING_PTR(host), shape[1], shape[0], channels,
+                   (uint8_t *)RSTRING_PTR(work), (uint8_t *)RSTRING_PTR(out));
 
   mrb_str_resize(mrb, out, (mrb_int)len);
   return out;
