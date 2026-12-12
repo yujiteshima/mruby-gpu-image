@@ -8,6 +8,8 @@ from matplotlib.colors import Normalize
 from PIL import Image
 ```
 
+Every function below is also a method of the array: `a.colormap(:viridis, vmin: 0, vmax: 1)` is `GPU::Image.colormap(a, :viridis, vmin: 0, vmax: 1)`, `rgb.write_png("out.png")` is `GPU::Image.write_png("out.png", rgb)`, and `rgb.encode_png` is `GPU::Image.encode_png(rgb)`. So `a.colormap.write_png("out.png")` is matplotlib's `imsave('out.png', a)`.
+
 ## Colormaps
 
 | Python | mruby-gpu-image | Notes |

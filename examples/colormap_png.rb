@@ -19,13 +19,13 @@ puts "colormap: #{grid.class} #{grid.shape.inspect} -> #{rgb.class} #{rgb.shape.
 bytes = GPU::Image.write_png("colormap_viridis.png", rgb)
 puts "colormap_viridis.png: #{bytes} bytes"
 
-# Fixed limits, as for the frames of a video: values above vmax get the last color.
-bytes = GPU::Image.write_png("colormap_magma.png",
-                             GPU::Image.colormap(grid, :magma, vmin: 0, vmax: 20000))
+# Fixed limits, as for the frames of a video: values above vmax get the last
+# color. The same two steps as methods, in one chain.
+bytes = grid.colormap(:magma, vmin: 0, vmax: 20000).write_png("colormap_magma.png")
 puts "colormap_magma.png: #{bytes} bytes"
 
 # A uint8 array with two dimensions is a grayscale image as it is. Here: one
 # channel of a crop of the picture above.
 crop = rgb[64...192, 64...192, 1]
-bytes = GPU::Image.write_png("colormap_gray.png", crop)
+bytes = crop.write_png("colormap_gray.png")           # the method; GPU::Image.write_png(path, crop) is the same
 puts "colormap_gray.png: #{crop.class} #{crop.shape.inspect}, #{bytes} bytes"

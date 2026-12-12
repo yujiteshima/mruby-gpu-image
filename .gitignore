@@ -5,6 +5,7 @@ build/
 
 # What the tests write, and the Python environment for tools/check_png.py
 test/out_*.png
+test/lowpass.png
 .venv/
 __pycache__/
 

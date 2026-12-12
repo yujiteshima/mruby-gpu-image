@@ -12,6 +12,8 @@ grid = f.reshape(1, 256) * f.reshape(256, 1)     # a GPU::SFloat of shape [256, 
 rgb  = GPU::Image.colormap(grid, :viridis)       # a GPU::UInt8 of shape [256, 256, 3], made on the GPU
 GPU::Image.write_png("grid.png", rgb)            # only now do the pixels reach the host
 GPU::Image.write_png("crop.png", rgb[64...192, 64...192, 1])   # two dimensions: a grayscale PNG
+
+grid.colormap.write_png("grid.png")              # the same as the two calls above, as methods
 ```
 
 [examples/colormap_png.rb](examples/colormap_png.rb) is this, with fixed limits and another colormap.
@@ -26,6 +28,16 @@ It builds on [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtim
 | `GPU::Image.colormaps` | the names: `[:gray, :viridis, :magma, :inferno, :plasma]` |
 | `GPU::Image.write_png(path, img)` | writes a `GPU::UInt8` of shape `[height, width]` (gray) or `[height, width, 3]` (RGB) as a PNG file, and returns the number of bytes written |
 | `GPU::Image.encode_png(img)` | the same file as a `String`, for a socket or an HTTP response |
+
+The same as methods on the arrays, so that a result can be saved in one chain, `out.colormap.write_png("lowpass.png")`:
+
+| | |
+|---|---|
+| `GPU::SFloat#colormap(name = :viridis, vmin: nil, vmax: nil)` | `GPU::Image.colormap(self, name, vmin: vmin, vmax: vmax)` |
+| `GPU::UInt8#write_png(path)` | `GPU::Image.write_png(path, self)` |
+| `GPU::UInt8#encode_png` | `GPU::Image.encode_png(self)` |
+
+**This gem reopens two classes of mruby-gpu-narray**, `GPU::SFloat` and `GPU::UInt8`, to add these three methods ([mrblib/image.rb](mrblib/image.rb)). It changes nothing else in them. Each method only calls the function next to it, so the results and the errors are the function's: `GPU::ShapeError` for an array whose shape is not an image's, for example. The other array classes do not get the methods, and calling one there is a `NoMethodError`.
 
 Planned: `gaussian_filter`, `zoom`, and small convolutions.
 

@@ -146,14 +146,14 @@ else
                GPU::Image.encode_png(references["noise32"]).size)
 
   # ---- write_png ----
-  out = "#{HERE}/out_test.png"
-  bytes = GPU::Image.write_png(out, references["rgb16"])
-  written = read_file(out)
+  out_path = "#{HERE}/out_test.png"
+  bytes = GPU::Image.write_png(out_path, references["rgb16"])
+  written = read_file(out_path)
   assert_true("write_png writes the reference file", written == read_file("#{REFERENCE}/rgb16.png"))
   assert_equal("write_png returns the bytes written", written.size, bytes)
-  GPU::Image.write_png(out, references["gray1"])
-  assert_true("write_png replaces an existing file", read_file(out) == read_file("#{REFERENCE}/gray1.png"))
-  File.delete(out)
+  GPU::Image.write_png(out_path, references["gray1"])
+  assert_true("write_png replaces an existing file", read_file(out_path) == read_file("#{REFERENCE}/gray1.png"))
+  File.delete(out_path)
   assert_raise("write_png into a missing directory raises",
                Object.const_defined?(:SystemCallError) ? SystemCallError : RuntimeError) do
     GPU::Image.write_png("#{HERE}/no-such-directory/out.png", references["gray1"])
@@ -185,12 +185,12 @@ else
   assert_raise("a shape error is an ArgumentError", ArgumentError) do
     GPU::Image.encode_png(uint8([4], [1, 2, 3, 4]))
   end
-  assert_raise("write_png(float32) -> TypeError", TypeError) { GPU::Image.write_png(out, f22) }
+  assert_raise("write_png(float32) -> TypeError", TypeError) { GPU::Image.write_png(out_path, f22) }
   assert_raise("write_png(path that is not a String) -> TypeError", TypeError) do
-    GPU::Image.write_png(:out, references["gray1"])
+    GPU::Image.write_png(:out_path, references["gray1"])
   end
-  assert_raise("write_png without an image -> ArgumentError", ArgumentError) { GPU::Image.write_png(out) }
-  assert_true("a rejected write_png writes no file", !File.exist?(out))
+  assert_raise("write_png without an image -> ArgumentError", ArgumentError) { GPU::Image.write_png(out_path) }
+  assert_true("a rejected write_png writes no file", !File.exist?(out_path))
 
   # ---- colormap: the result ----
   VIRIDIS_0   = [68, 1, 84]
@@ -317,11 +317,11 @@ else
   GPU.sync
   ramp = GPU::Image.colormap(ramp_values, :viridis, vmin: -0.5, vmax: 255.5)
   assert_true("colormap records one dispatch and does not run it", GPU.pending == 1, "pending = #{GPU.pending}")
-  GPU::Image.write_png(out, ramp)
+  GPU::Image.write_png(out_path, ramp)
   assert_true("write_png waits for it", GPU.pending == 0, "pending = #{GPU.pending}")
   assert_true("colormap then write_png writes the viridis reference",
-              read_file(out) == read_file("#{REFERENCE}/viridis_ramp.png"))
-  File.delete(out)
+              read_file(out_path) == read_file("#{REFERENCE}/viridis_ramp.png"))
+  File.delete(out_path)
 
   # ---- with mruby-gpu-narray's own arrays ----
   nested = GPU::Image.colormap(GPU::SFloat[[0, 1], [2, 3]])
@@ -345,8 +345,8 @@ else
   assert_equal("its corners and its middle", [[0, 0, 0], [128, 128, 128], [128, 128, 128], [255, 255, 255], [64, 64, 64]],
                [grid_rgb[0, 0, true], grid_rgb[0, 255, true], grid_rgb[255, 0, true], grid_rgb[255, 255, true],
                 grid_rgb[64, 64, true]].map { |px| px.to_a })
-  assert_true("a 256x256 RGB PNG is written", GPU::Image.write_png(out, grid_rgb) > 100)
-  File.delete(out)
+  assert_true("a 256x256 RGB PNG is written", GPU::Image.write_png(out_path, grid_rgb) > 100)
+  File.delete(out_path)
 
   # A crop: slicing before the colormap and after it give the same pixels.
   crop_first = GPU::Image.colormap(grid[100...104, 50...58], :viridis, vmin: 0, vmax: 510)
@@ -374,6 +374,49 @@ else
   end
   assert_raise("encode_png(uint16) -> TypeError", TypeError) { GPU::Image.encode_png(GPU::UInt16.zeros(2, 2)) }
   assert_raise("encode_png(int32) -> TypeError", TypeError) { GPU::Image.encode_png(GPU::Int32.zeros(2, 2, 3)) }
+
+  # ---- the methods on the arrays ----
+  # An SFloat [256, 256] made on the host: a bump in the middle.
+  out_values = []
+  256.times { |y| 256.times { |x| out_values.push(1.0 / (1.0 + ((x - 128) * (x - 128) + (y - 128) * (y - 128)) / 400.0)) } }
+  out = GPU::SFloat.cast(out_values).reshape(256, 256)
+  Dir.chdir(HERE) do
+    bytes_written = out.colormap.write_png("lowpass.png")
+    assert_true('out.colormap.write_png("lowpass.png") writes what the functions write',
+                read_file("lowpass.png") == GPU::Image.encode_png(GPU::Image.colormap(out)))
+    assert_equal("and returns the bytes written", File.size("lowpass.png"), bytes_written)
+    File.delete("lowpass.png")
+  end
+  picture = out.colormap
+  assert_true("SFloat#colormap returns a GPU::UInt8", picture.class == GPU::UInt8, picture.class.to_s)
+  assert_equal("of the shape [256, 256, 3]", [256, 256, 3], picture.shape)
+  assert_equal("the middle is viridis's last color and a corner its first",
+               [VIRIDIS_255, VIRIDIS_0], [picture[128, 128, true].to_a, picture[0, 0, true].to_a])
+  assert_equal("SFloat#colormap(name, vmin:, vmax:) is GPU::Image.colormap",
+               GPU::Image.colormap(out, :magma, vmin: 0.25, vmax: 0.75).to_a,
+               out.colormap(:magma, vmin: 0.25, vmax: 0.75).to_a)
+  assert_equal("SFloat#colormap(vmax:) keeps the default colormap",
+               GPU::Image.colormap(out, :viridis, vmax: 0.5).to_a, out.colormap(vmax: 0.5).to_a)
+  assert_true("UInt8#encode_png is GPU::Image.encode_png",
+              picture.encode_png == GPU::Image.encode_png(picture))
+  assert_true("UInt8#encode_png of a gray image is the reference",
+              references["gray16"].encode_png == read_file("#{REFERENCE}/gray16.png"))
+  assert_raise("SFloat#colormap on one dimension -> GPU::ShapeError", GPU::ShapeError) do
+    GPU::SFloat.new(4).seq.colormap
+  end
+  assert_raise("SFloat#colormap with an unknown name -> ArgumentError", ArgumentError) { out.colormap(:jet) }
+  assert_raise("SFloat#colormap with vmin > vmax -> ArgumentError", ArgumentError) { out.colormap(vmin: 1, vmax: 0) }
+  assert_raise("UInt8#write_png on one dimension -> GPU::ShapeError", GPU::ShapeError) do
+    GPU::UInt8.new(4).seq.write_png(out_path)
+  end
+  assert_raise("UInt8#encode_png on [h, w, 4] -> GPU::ShapeError", GPU::ShapeError) do
+    GPU::UInt8.zeros(2, 2, 4).encode_png
+  end
+  assert_true("only float32 arrays have colormap",
+              !GPU::UInt8.zeros(2, 2).respond_to?(:colormap) && !GPU::Int32.zeros(2, 2).respond_to?(:colormap))
+  assert_true("only uint8 arrays have write_png and encode_png",
+              !out.respond_to?(:write_png) && !out.respond_to?(:encode_png) &&
+              !GPU::UInt16.zeros(2, 2).respond_to?(:write_png))
 
   # ---- summary ----
   puts

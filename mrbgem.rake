@@ -11,7 +11,8 @@ MRuby::Gem::Specification.new('mruby-gpu-image') do |spec|
   #
   # mruby-gpu-runtime is the Vulkan core, and this gem calls its C API
   # (gpu_runtime.h). mruby-gpu-narray has the array classes: GPU::Image takes
-  # GPU::SFloat and GPU::UInt8 arrays and returns GPU::UInt8.
+  # GPU::SFloat and GPU::UInt8 arrays and returns GPU::UInt8, and
+  # mrblib/image.rb adds methods to those two classes.
   spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
   spec.add_dependency 'mruby-gpu-narray', github: 'yujiteshima/mruby-gpu-narray', branch: 'main'
 
