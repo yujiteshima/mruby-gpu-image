@@ -58,9 +58,17 @@ void mrb_mruby_gpu_image_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, image, "colormaps", image_colormaps, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, image, "encode_png", image_encode_png, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, image, "write_png", image_write_png, MRB_ARGS_REQ(2));
+  mrb_define_module_function(mrb, image, "gaussian_filter", image_gaussian_filter,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(5, 0));
+  mrb_define_module_function(mrb, image, "zoom", image_zoom, MRB_ARGS_REQ(2) | MRB_ARGS_KEY(4, 0));
+  mrb_define_module_function(mrb, image, "correlate", image_correlate,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
+  mrb_define_module_function(mrb, image, "convolve", image_convolve,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
 }
 
 void mrb_mruby_gpu_image_gem_final(mrb_state *mrb) {
   /* Before the runtime's final, which tears the device down. */
   image_colormap_final(mrb);
+  image_ndimage_final(mrb);
 }

@@ -4,7 +4,7 @@
 
 > **Image processing for mruby on the GPU: a small part of scipy.ndimage, plus colormaps and PNG output.**
 
-🚧 **Work in progress**, as part of the Ruby Association Grant 2026 project "Expanding GPU computing libraries for mruby" ([selection result](https://www.ruby.or.jp/en/news/20261102)). Colormaps and PNG output work today; the filters are planned.
+🚧 **Work in progress**, as part of the Ruby Association Grant 2026 project "Expanding GPU computing libraries for mruby" ([selection result](https://www.ruby.or.jp/en/news/20261102)). Colormaps, PNG output, `gaussian_filter`, `zoom` and small convolutions work today.
 
 ```ruby
 f    = GPU::SFloat.new(256).seq
@@ -28,20 +28,24 @@ It builds on [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtim
 | `GPU::Image.colormaps` | the names: `[:gray, :viridis, :magma, :inferno, :plasma]` |
 | `GPU::Image.write_png(path, img)` | writes a `GPU::UInt8` of shape `[height, width]` (gray) or `[height, width, 3]` (RGB) as a PNG file, and returns the number of bytes written |
 | `GPU::Image.encode_png(img)` | the same file as a `String`, for a socket or an HTTP response |
+| `GPU::Image.gaussian_filter(a, sigma, order: 0, mode: :reflect, cval: 0.0, truncate: 4.0, radius: nil)` | SciPy's `gaussian_filter` of a `GPU::SFloat` of shape `[height, width]`: a new `GPU::SFloat` of that shape |
+| `GPU::Image.zoom(a, zoom, order: 3, mode: :constant, cval: 0.0, grid_mode: false)` | SciPy's `zoom`, with `order: 0` (nearest) or `order: 1` (linear) for now |
+| `GPU::Image.correlate(a, weights, mode: :reflect, cval: 0.0, origin: 0)` | SciPy's `correlate` with a small kernel: nested Arrays or a `GPU::SFloat` |
+| `GPU::Image.convolve(a, weights, mode: :reflect, cval: 0.0, origin: 0)` | SciPy's `convolve` |
 
 The same as methods on the arrays, so that a result can be saved in one chain, `out.colormap.write_png("lowpass.png")`:
 
 | | |
 |---|---|
 | `GPU::SFloat#colormap(name = :viridis, vmin: nil, vmax: nil)` | `GPU::Image.colormap(self, name, vmin: vmin, vmax: vmax)` |
+| `GPU::SFloat#gaussian_filter(sigma, ...)` | `GPU::Image.gaussian_filter(self, sigma, ...)`, with the same keywords |
+| `GPU::SFloat#zoom(zoom, ...)` | `GPU::Image.zoom(self, zoom, ...)` |
 | `GPU::UInt8#write_png(path)` | `GPU::Image.write_png(path, self)` |
 | `GPU::UInt8#encode_png` | `GPU::Image.encode_png(self)` |
 
-**This gem reopens two classes of mruby-gpu-narray**, `GPU::SFloat` and `GPU::UInt8`, to add these three methods ([mrblib/image.rb](mrblib/image.rb)). It changes nothing else in them. Each method only calls the function next to it, so the results and the errors are the function's: `GPU::ShapeError` for an array whose shape is not an image's, for example. The other array classes do not get the methods, and calling one there is a `NoMethodError`.
+**This gem reopens two classes of mruby-gpu-narray**, `GPU::SFloat` and `GPU::UInt8`, to add these five methods ([mrblib/image.rb](mrblib/image.rb), [mrblib/ndimage.rb](mrblib/ndimage.rb)). It changes nothing else in them. Each method only calls the function next to it, so the results and the errors are the function's: `GPU::ShapeError` for an array whose shape is not an image's, for example. The other array classes do not get the methods, and calling one there is a `NoMethodError`. `correlate` and `convolve` are not methods: NumPy has one-dimensional functions of those names, and an array method should not look like them.
 
-Planned: `gaussian_filter`, `zoom`, and small convolutions.
-
-[docs/numpy-mapping.md](docs/numpy-mapping.md) maps these to matplotlib and Pillow.
+[docs/numpy-mapping.md](docs/numpy-mapping.md) maps these to scipy.ndimage, CuPy, matplotlib and Pillow.
 
 ### `colormap`
 
@@ -86,6 +90,61 @@ Two limits to know:
 - **Where mruby limits the length of a String, large images cannot be encoded.** The encoder's memory is three Strings, so that the garbage collector frees them whatever happens. mruby caps a String at 1 MiB by default (`MRB_STR_LENGTH_MAX`) on every platform but Linux, macOS, FreeBSD and OpenBSD. There, `encode_png` and `write_png` raise `ArgumentError` ("string too long") for an image of more than about 780 kB of pixels, which is about 510×510 RGB or 880×880 gray. Build mruby with a larger `MRB_STR_LENGTH_MAX`, or 0 for no cap, to lift it.
 
 Errors: `TypeError` for anything but a `GPU::UInt8`, `GPU::ShapeError` for any other shape or an extent of 0. A file that cannot be written raises the `SystemCallError` for the reason (`Errno::ENOENT`, ...) in a build with mruby-errno, which the `default` gembox has, and a `RuntimeError` otherwise.
+
+### `gaussian_filter`, `zoom`, `correlate` and `convolve`
+
+```ruby
+smooth = GPU::Image.gaussian_filter(frame, 2.0)                  # scipy.ndimage.gaussian_filter(frame, 2.0)
+dx     = GPU::Image.gaussian_filter(frame, 1.5, order: [0, 1])   # the derivative along the rows
+half   = GPU::Image.zoom(frame, 0.5, order: 1)                   # linear: [240, 320] from [480, 640]
+edges  = GPU::Image.convolve(frame, [[0, 1, 0], [1, -4, 1], [0, 1, 0]])
+frame.gaussian_filter(2.0).zoom(0.5, order: 1).colormap          # as methods, in one chain
+```
+
+The names, the arguments, their defaults and the results are SciPy's ([scipy.ndimage](https://docs.scipy.org/doc/scipy/reference/ndimage.html) 1.13), within the [tolerance](#tolerance) below. The image is a `GPU::SFloat` of two dimensions, and the result is a new one.
+
+- `gaussian_filter`'s `sigma`, `order`, `mode` and `radius`, `zoom`'s factor, and the `origin` of `correlate` and `convolve` are one value for both axes or an Array of two, `[axis 0, axis 1]`, as SciPy's sequences are.
+- **Modes** are SciPy's names, as a Symbol or a String, also with `_` for `-` (`:grid_wrap`): `reflect` (the filters' default), `constant` (`zoom`'s default), `nearest`, `mirror`, `wrap`, `grid-mirror`, `grid-constant` and `grid-wrap`. As in SciPy, the filters take `grid-mirror` as `reflect`, `grid-constant` as `constant` and `grid-wrap` as `wrap`. For `zoom`, `wrap` repeats the image with a period one pixel shorter than the image, and `constant` makes a pixel that maps outside the image `cval` without interpolating. Those are SciPy's rules; `grid-wrap` and `grid-constant` are the plain ones.
+- `gaussian_filter` leaves an axis alone when its sigma is 1e-15 or less, as SciPy does, and with both axes left alone it returns a copy. The radius of a pass is `int(truncate * sigma + 0.5)`, or `radius:` when that is given.
+- `zoom`'s output has `round(n * zoom)` pixels on an axis of `n`, rounded half to even as in Python: 5 × 1.5 → 8, 3 × 1.5 → 4. An extent of 0 gives an empty array. **Only `order: 0` and `order: 1` work.** SciPy's default order is 3, a cubic spline, and so is this gem's, so `zoom(a, 2)` raises `ArgumentError`, saying to give `order: 0` or `order: 1`, instead of returning something other than SciPy's result.
+- `correlate` and `convolve` take the weights as nested Arrays of numbers (`[[1, 2, 1], [2, 4, 2], [1, 2, 1]]`), or as a `GPU::SFloat` of two dimensions, which the shader reads where it is. As in SciPy they leave out weights whose magnitude is 2⁻⁵² or less, and NaN, so a 0 in the kernel does not spread a NaN of the image. `gaussian_filter` keeps all its weights, as SciPy's does, so a NaN spreads to every pixel its kernel reaches. For both functions, as in SciPy, the weight at index ⌊k / 2⌋ + origin on an axis of extent k lies on the output pixel; `convolve` takes the others in the opposite direction.
+
+Left out, and why:
+
+- `output=`: the result is always a new array, as with the other GPU gems' functions.
+- `axes=`: the image has two axes, and a sigma of 0 leaves one alone.
+- `zoom`'s `prefilter=`: it matters only for orders 2 and above.
+- More dimensions than two, and dtypes other than float32 (below).
+- SciPy's warning for `grid_mode: true` with `constant` or `wrap`: mruby has no warnings. The result is SciPy's.
+
+**Dtypes.** Only `GPU::SFloat`. Another array raises `TypeError`, and the message says to convert it first with `GPU::SFloat.cast(image)`, which runs on the GPU; the result is then float32. SciPy would filter a uint8 image into uint8, cutting the fractions off, and zoom it with rounding and clipping. That is a next step.
+
+Where this differs from SciPy:
+
+- A negative or non-finite sigma, an `order` outside 0 to 32 and a radius outside 0 to 32767 raise `ArgumentError`. SciPy skips an axis whose sigma is negative.
+- `cval` and the weights, the Gaussian's too, must fit in float32 (±3.4e38); NaN and infinity are fine. SciPy computes with float64 weights.
+- An image may have at most 65,535 rows, 16,777,215 columns (and at most `GPU.info[:max_workgroups]` × 64) and 2³¹ − 1 pixels, and a kernel at most 65,535 weights on a side and 16,777,216 in all. More raises `GPU::ShapeError` before anything is recorded.
+
+`gaussian_filter` records two dispatches, one for each axis (one when an axis is left alone, and a copy when both are), and `zoom`, `correlate` and `convolve` record one. None of them reads anything back: the result waits in the batch, as mruby-gpu-narray's results do. The weights of the last kernels and the tables of the last zooms stay on the GPU, so a call with the same arguments as a recent one, as for each frame of a video, uploads nothing.
+
+Errors: `TypeError` for an image that is not a `GPU::SFloat` and for an argument of the wrong class, `GPU::ShapeError` for an image or a kernel that does not have two dimensions, a kernel whose rows differ in length, and the sizes above, and `ArgumentError` for a value out of range, an unknown mode or an invalid origin.
+
+#### Tolerance
+
+The GPU adds in float32, and SciPy in float64, rounding once at the end. For each output value, the difference from SciPy's is at most
+
+- (taps + 2 × passes) × 2⁻²⁴ × W × M for `gaussian_filter`, `correlate` and `convolve`. Taps is the number of weights used (both passes' for `gaussian_filter`), passes is 1, or 2 for `gaussian_filter` with both axes, W is the sum of the weights' magnitudes (the product of both passes' sums for `gaussian_filter`), and M is the largest magnitude among the values the filter reads (and `cval` in `constant` mode);
+- 16 × 2⁻²⁴ × M for `zoom` with `order: 1`;
+- 0 for `zoom` with `order: 0`: the values are SciPy's, bit for bit, with -0.0 becoming +0.0 as it does there.
+
+Where SciPy gives NaN the result is NaN, and where it gives an infinity, the same infinity. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes SciPy's results, with these tolerances, for the tests. In the 115 cases of the committed file and 3,000 random ones (images of 1 to 200 pixels on a side, with NaN, infinities and -0.0 among the values), the largest difference was 30 % of the bound for `gaussian_filter`, 14 % for `zoom` and 2 % for `correlate` and `convolve`, on an Apple M6.
+
+Not within the bound: a sum that passes ±3.4e38 on the way, which SciPy's float64 sum can come back from and the GPU's float32 one cannot; and the sign of a zero that `gaussian_filter` returns, because SciPy's sum starts with the middle tap and the GPU's with +0.
+
+Two places where SciPy 1.13 does not do what it means to, and this gem does not follow it (neither is in the fixtures):
+
+- `correlate` and `convolve` in `reflect` mode, on an axis of n pixels: a tap that falls at index −4n, −6n, −8n, ... reads outside the row, because `NI_InitFilterOffsets` maps it to −1 instead of 0. It takes a kernel that reaches that far, such as 1 × 17 on an image 2 pixels wide, whose first output pixel then gets the last pixel of the row before. The code is the same in SciPy's main branch today. `gaussian_filter` uses `correlate1d`, which is right.
+- The Gaussian's weights for a derivative compute the powers of x in int64, which wrap around once the radius to the power `order` passes 2⁶³: sigma 30 with `order: 10`, for one, gives weights that are silently wrong. This gem computes the powers in float64.
 
 ## Design
 
@@ -134,10 +193,44 @@ The encoder's output depends only on the pixels and is the same on every platfor
 
 `write_png` uses `fopen` and `fwrite`. mruby-io would add a dependency for one call, and a build for a small device may leave it out. `encode_png` returns the bytes for a program that wants to send them somewhere else.
 
+### The filters are one dispatch for each pass
+
+[shader/correlate.comp](shader/correlate.comp) makes one output pixel per invocation, in workgroups of 64 × 1 and a dispatch of ⌈width / 64⌉ × height groups. It serves `correlate`, `convolve`, each pass of `gaussian_filter` and its copy. Each invocation reads its kernel's weights from a buffer of float32 values, and the pixels under them. A pixel whose kernel lies inside the image does only that. Near an edge, a tap that falls outside the image reads `cval`, or the pixel the mode maps it to, with a modulo that holds at any distance: a kernel may be larger than the image, and a 33-tap Gaussian on an image of 4 pixels gives SciPy's result.
+
+`gaussian_filter` is separable, so it is two dispatches: axis 0 into an intermediate float32 image, then axis 1 of that. Each pixel then reads 2 × (2r + 1) taps instead of (2r + 1)². SciPy works the same way and rounds its intermediate image to float32 too, which keeps the two results close. The intermediate image is one buffer kept from call to call. Each call's first dispatch writes it and its second reads it, and the runtime runs the dispatches of a batch in the order they were recorded, each after the one before has finished, so a later call does not disturb one still waiting in the batch.
+
+The host decides what the GPU computes, in float64 and SciPy's way: the Gaussian's weights (`_gaussian_kernel1d`, with NumPy's pairwise sum for the normalization), where the kernel sits (`convolve`'s flip and origin), and which weights are left out. The shader gets that in 16 bytes of push constants: the width and the flags, the kernel's extents, its offsets and `cval`. The height is the dispatch's height in groups. 16 bytes keeps a batch at its full 256 dispatches, because the runtime counts every dispatch of a batch at the largest block's size, within 4096 bytes; 32 would halve it. A `GPU::SFloat` kernel is bound as the weights buffer as it is, with no copy and no read; the shader flips it for `convolve` and finds the weights to leave out from their bits.
+
+The weights and the tables are kept in eight buffers, by their content. A buffer that dispatches may still read is never written again: one that falls out is released, and the runtime frees it once they have run.
+
+### `zoom` reads a table
+
+Zooming is separable as well: which input rows an output row reads, and with which weights, does not depend on the column. The host works out, for each output row and each output column, the two input indices and their weights, the way SciPy's `NI_ZoomShift` does in float64: the coordinate `k (n − 1) / (m − 1)`, or `(k + ½) n / m − ½` with `grid_mode`, `map_coordinate` for the mode, and the indices the spline takes at the edges. [shader/zoom.comp](shader/zoom.comp) reads two entries of that table and one or four pixels. The pixels chosen are SciPy's on every device, however it rounds float32, and `order: 0` copies SciPy's values exactly. The table of a 640 × 480 output is 4,488 words, 18 kB.
+
+On a 640 × 480 frame, after a second of warm-up ([tools/bench_ndimage.rb](tools/bench_ndimage.rb); the median of 50 calls, GPU time from `GPU.profile`'s timestamps, and the wall time of the call and its `GPU.sync`):
+
+| | GPU, Apple M6 | wall, Apple M6 |
+|---|---|---|
+| `gaussian_filter(frame, 1.0)`, two dispatches | 74 µs | 0.20 ms |
+| `gaussian_filter(frame, 2.0)` | 126 µs | 0.26 ms |
+| `gaussian_filter(frame, 4.0)` | 233 µs | 0.38 ms |
+| `zoom(frame, 0.5, order: 1)` | 11 µs | 0.13 ms |
+| `zoom(frame, 2, order: 1)`, 1280 × 960 | 35 µs | 0.25 ms |
+| `correlate(frame, 3x3)` | 40 µs | 0.17 ms |
+| `convolve(frame, 5x5)`, an Array or a `GPU::SFloat` | 92 µs | 0.24 ms |
+
+On the M6 a filter takes about 4 µs per tap of its kernel on such a frame (for `gaussian_filter`, the taps of both passes). Without the warm-up the first calls took three times as long: the GPU runs slowly until it has been busy for a while.
+
+### The C is a core and a binding
+
+The C that decides what the GPU computes is in [src/core/](src/core/): plain C with no mruby header, which takes and returns plain types and reports a failure as a value, with the reason in one record. [src/ndimage.c](src/ndimage.c) is the binding for mruby: it reads the Ruby arguments, raises the core's errors, keeps the buffers and records the dispatches through mruby-gpu-runtime's C API. That is the layout mruby-gpu-runtime's [docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md) describes, so that the core can serve another Ruby too. The core turns off the contraction of floating-point expressions, so that its float64 arithmetic is the same in every build. The dispatches move into the core when the runtime has a core API of its own (mruby-gpu-runtime#26).
+
 ### What is fixed, and what is open
 
 - The input of `colormap` is float32 with two dimensions. Other dtypes and shapes can be allowed later.
 - Reversed colormaps (`viridis_r`), a `bad:` color for NaN, RGBA and 16-bit PNGs, and reading PNG files are not there.
+- The filters and `zoom` take float32 with two dimensions. `GPU::UInt8` in and out, as SciPy does it, and more dimensions can come later.
+- `zoom` with `order:` 2 to 5 (B-splines, with SciPy's prefilter), and scipy.ndimage's other functions (`uniform_filter`, `median_filter`, `shift`, `rotate`, `affine_transform`, ...) are not there.
 
 ## Requirements
 
@@ -181,6 +274,15 @@ python3 tools/check_png.py --sips    # also decodes each file with macOS's Image
 ```
 
 [tools/check_png.py](tools/check_png.py) makes each image's pixels from the same formula as the test script. With `--matplotlib` (in a virtual environment that has matplotlib) it takes viridis from matplotlib instead of from this gem's table. After a change to the encoder, `mruby test/image_test.rb --write-references` writes the files again; check them with the script before committing them.
+
+`gaussian_filter`, `zoom`, `correlate` and `convolve` are compared with SciPy's results in [test/fixtures/ndimage.txt](test/fixtures/ndimage.txt): 115 cases, with images of 1 × 1 up to wider than a workgroup, every mode, kernels larger than the image, and NaN, infinities and -0.0 among the values. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes that file in a virtual environment with SciPy, and also writes random cases, for a longer run on a device that is not committed:
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install scipy
+.venv/bin/python tools/ndimage_fixtures.py                          # test/fixtures/ndimage.txt
+.venv/bin/python tools/ndimage_fixtures.py --random 500 /tmp/r.txt   # 500 random cases
+/path/to/mruby test/image_test.rb --ndimage /tmp/r.txt
+```
 
 ### Changing a shader
 
