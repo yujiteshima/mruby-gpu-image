@@ -20,6 +20,9 @@
     GPU_IMG_ZOOM_Y_ROWS < 1 || GPU_IMG_ZOOM_Y_ROWS > 8 || GPU_IMG_COPY_ROWS < 1 || GPU_IMG_COPY_ROWS > 8
 #error "an invocation makes 1 to 8 pixels"
 #endif
+#if GPU_IMG_CONSTANT_LOOP != 0 && GPU_IMG_CONSTANT_LOOP != 1
+#error "GPU_IMG_CONSTANT_LOOP is 0 or 1"
+#endif
 
 #include <float.h>
 #include <math.h>
@@ -407,17 +410,34 @@ static void pass_push(gpu_img_pass *pass, long height, long width, uint32_t cval
   pass->push[3] = 0;
 }
 
-/* filter_y.comp: a kernel of kh x kw, or the copy. */
+/* The flags with GPU_IMG_FILTER_LOOP when a pass of `taps` weights is a
+ * loop rather than unrolled (see gpu_image_core.h). The loop takes each tap
+ * through tap(), which tests the weight itself, so it drops the mask. */
+static uint32_t loop_flags(uint32_t flags, long taps, long mode) {
+  if (flags & GPU_IMG_FILTER_COPY) return flags;
+  if (taps > GPU_IMG_UNROLL_TAPS ||
+      (flags & (GPU_IMG_FILTER_GENERAL_Y | GPU_IMG_FILTER_GENERAL_X)) != 0 ||
+      ((flags & GPU_IMG_FILTER_SKIP) && !(flags & GPU_IMG_FILTER_MASK)) ||
+      (mode == GPU_IMG_MODE_CONSTANT && GPU_IMG_CONSTANT_LOOP)) {
+    flags = (flags | GPU_IMG_FILTER_LOOP) & ~GPU_IMG_FILTER_MASK;
+  }
+  return flags;
+}
+
+/* filter_y.comp: a kernel of kh x kw, or the copy. `mask` is two words of
+ * GPU_IMG_FILTER_MASK. */
 static void filter_y_pass(gpu_img_pass *pass, long height, long width, long kh, long kw,
-                          long left_y, long left_x, long mode, uint32_t flags, uint32_t cval) {
+                          long left_y, long left_x, long mode, uint32_t flags, uint32_t cval,
+                          const uint32_t *mask) {
   long rows;
+  if (needs_general(height, kh, left_y, mode)) flags |= GPU_IMG_FILTER_GENERAL_Y;
+  if (needs_general(width, kw, left_x, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
+  flags = loop_flags(flags, kh * kw, mode);
   if (flags & GPU_IMG_FILTER_COPY) rows = GPU_IMG_COPY_ROWS;
+  else if (flags & GPU_IMG_FILTER_LOOP) rows = 1;
   else if (kw == 1) rows = GPU_IMG_FILTER_Y_ROWS;
   else if (kh * kw <= 9) rows = GPU_IMG_FILTER_2D_ROWS;
   else rows = 1;
-  if (needs_general(height, kh, left_y, mode)) flags |= GPU_IMG_FILTER_GENERAL_Y;
-  if (needs_general(width, kw, left_x, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
-  if (kh * kw > GPU_IMG_UNROLL_TAPS) flags |= GPU_IMG_FILTER_LOOP;
 
   memset(pass, 0, sizeof(*pass));
   pass->shader = GPU_IMG_SHADER_FILTER_Y;
@@ -429,6 +449,10 @@ static void filter_y_pass(gpu_img_pass *pass, long height, long width, long kh, 
   pass->spec[GPU_IMG_SPEC_LEFT_Y] = (uint32_t)left_y;
   pass->spec[GPU_IMG_SPEC_LEFT_X] = (uint32_t)left_x;
   pass->spec[GPU_IMG_SPEC_ROWS] = (uint32_t)rows;
+  if (flags & GPU_IMG_FILTER_MASK) {
+    pass->spec[GPU_IMG_SPEC_Y_MASK_LO] = mask[0];
+    pass->spec[GPU_IMG_SPEC_Y_MASK_HI] = mask[1];
+  }
   pass_push(pass, height, width, cval);
   pass->groups[0] = group_count(width);
   pass->groups[1] = ceil_div(height, rows);
@@ -436,10 +460,11 @@ static void filter_y_pass(gpu_img_pass *pass, long height, long width, long kh, 
 
 /* filter_x.comp: a kernel of one row of k. */
 static void filter_x_pass(gpu_img_pass *pass, long height, long width, long k, long left,
-                          long mode, uint32_t flags, uint32_t cval) {
-  const long cols = GPU_IMG_FILTER_X_COLS;
+                          long mode, uint32_t flags, uint32_t cval, const uint32_t *mask) {
+  long cols;
   if (needs_general(width, k, left, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
-  if (k > GPU_IMG_UNROLL_TAPS) flags |= GPU_IMG_FILTER_LOOP;
+  flags = loop_flags(flags, k, mode);
+  cols = (flags & GPU_IMG_FILTER_LOOP) ? 1 : GPU_IMG_FILTER_X_COLS;
 
   memset(pass, 0, sizeof(*pass));
   pass->shader = GPU_IMG_SHADER_FILTER_X;
@@ -449,6 +474,10 @@ static void filter_x_pass(gpu_img_pass *pass, long height, long width, long k, l
   pass->spec[GPU_IMG_SPEC_K] = (uint32_t)k;
   pass->spec[GPU_IMG_SPEC_LEFT] = (uint32_t)left;
   pass->spec[GPU_IMG_SPEC_COLS] = (uint32_t)cols;
+  if (flags & GPU_IMG_FILTER_MASK) {
+    pass->spec[GPU_IMG_SPEC_X_MASK_LO] = mask[0];
+    pass->spec[GPU_IMG_SPEC_X_MASK_HI] = mask[1];
+  }
   pass_push(pass, height, width, cval);
   pass->groups[0] = group_count(ceil_div(width, cols));
   pass->groups[1] = (uint32_t)height;
@@ -482,15 +511,15 @@ long gpu_img_gaussian_pass(long height, long width, long axis, double sigma, lon
     }
   }
   /* correlate1d with origin 0: tap k of n reads index i + k - n / 2. */
-  if (axis == 0) filter_y_pass(pass, height, width, n, 1, radius, 0, mode, 0, cbits);
-  else filter_x_pass(pass, height, width, n, radius, mode, 0, cbits);
+  if (axis == 0) filter_y_pass(pass, height, width, n, 1, radius, 0, mode, 0, cbits, NULL);
+  else filter_x_pass(pass, height, width, n, radius, mode, 0, cbits, NULL);
   return n;
 }
 
 long gpu_img_copy_pass(long height, long width, uint32_t max_groups_x, gpu_img_pass *pass,
                        uint32_t *weights) {
   if (gpu_img_size_check(height, width, max_groups_x) < 0) return -1;
-  filter_y_pass(pass, height, width, 1, 1, 0, 0, GPU_IMG_MODE_NEAREST, GPU_IMG_FILTER_COPY, 0);
+  filter_y_pass(pass, height, width, 1, 1, 0, 0, GPU_IMG_MODE_NEAREST, GPU_IMG_FILTER_COPY, 0, NULL);
   weights[0] = bits_of(1.0f);
   return 1;
 }
@@ -499,11 +528,11 @@ long gpu_img_copy_pass(long height, long width, uint32_t max_groups_x, gpu_img_p
 
 long gpu_img_correlate_pass(long height, long width, long kh, long kw, long origin_y,
                             long origin_x, long convolve, long mode, double cval,
-                            uint32_t max_groups_x, gpu_img_pass *pass) {
+                            uint32_t max_groups_x, const uint32_t *weights, gpu_img_pass *pass) {
   const long extent[2] = { kh, kw };
   const long origin[2] = { origin_y, origin_x };
   long left[2];
-  uint32_t cbits, flags;
+  uint32_t cbits, flags, mask[2] = { 0, 0 };
 
   if (gpu_img_size_check(height, width, max_groups_x) < 0 || filter_mode_check(mode) < 0 ||
       cval_bits(cval, &cbits) < 0) {
@@ -534,8 +563,17 @@ long gpu_img_correlate_pass(long height, long width, long kh, long kw, long orig
                         GPU_IMG_MAX_TAPS, kh, kw);
   }
   flags = GPU_IMG_FILTER_SKIP | (convolve ? GPU_IMG_FILTER_FLIP : 0u);
-  if (kh == 1 && kw > 1) filter_x_pass(pass, height, width, kw, left[1], mode, flags, cbits);
-  else filter_y_pass(pass, height, width, kh, kw, left[0], left[1], mode, flags, cbits);
+  /* The weights the shader leaves out, as filter_common.glsl's used() finds
+   * them: magnitude above 2^-52 and at most infinity's. */
+  if (weights && kh * kw <= GPU_IMG_UNROLL_TAPS) {
+    flags |= GPU_IMG_FILTER_MASK;
+    for (long i = 0; i < kh * kw; i++) {
+      const uint32_t m = weights[i] & 0x7fffffffu;
+      if (m > 0x25800000u && m <= 0x7f800000u) mask[i / 32] |= 1u << (i % 32);
+    }
+  }
+  if (kh == 1 && kw > 1) filter_x_pass(pass, height, width, kw, left[1], mode, flags, cbits, mask);
+  else filter_y_pass(pass, height, width, kh, kw, left[0], left[1], mode, flags, cbits, mask);
   return 0;
 }
 

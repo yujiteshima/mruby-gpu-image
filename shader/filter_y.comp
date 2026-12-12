@@ -30,7 +30,9 @@ layout(constant_id = 2) const int KH = 1;       // the kernel's rows
 layout(constant_id = 3) const int KW = 1;       // and columns
 layout(constant_id = 4) const int LEFT_Y = 0;   // tap (ky, kx) of output (y, x) reads
 layout(constant_id = 5) const int LEFT_X = 0;   // input (y + ky - LEFT_Y, x + kx - LEFT_X)
-layout(constant_id = 6) const int ROWS = 1;     // 1 to 8
+layout(constant_id = 6) const int ROWS = 1;     // 1 to 8; 1 with LOOP
+layout(constant_id = 7) const uint MASK_LO = 0u;   // with MASK: bit i of the two is set when
+layout(constant_id = 8) const uint MASK_HI = 0u;   // weight i is in the sum, for i < 64
 
 layout(set = 0, binding = 0) readonly  buffer Src     { float src[]; };    // [height, width]
 layout(set = 0, binding = 1) writeonly buffer Dst     { float dst[]; };    // [height, width]
@@ -46,6 +48,7 @@ layout(push_constant) uniform PushConstants {
 const int TAPS = KH * KW;
 const bool SKIPPED = (FLAGS & 1u) != 0u;
 const bool FLIPPED = (FLAGS & 2u) != 0u;
+const bool MASKED = (FLAGS & 64u) != 0u;
 
 #include "filter_common.glsl"
 
@@ -53,6 +56,9 @@ const bool COPYING = (FLAGS & COPY) != 0u;
 const bool GENERAL_ROWS = (FLAGS & GENERAL_Y) != 0u;
 const bool GENERAL_COLUMNS = (FLAGS & GENERAL_X) != 0u;
 const bool LOOPED = (FLAGS & LOOP) != 0u;
+// A kernel of one column that sits on the pixel's column reads the pixel's
+// own column, which is inside the image: mode constant need not test it.
+const bool OWN_COLUMN = KW == 1 && LEFT_X == 0;
 
 // The sums of the ROWS pixels: eight variables, and no array. V3D's compiler
 // puts an array that a loop indexes in scratch memory before it unrolls the
@@ -65,7 +71,8 @@ float pixel(int sy, int sx) {
     float v = src[fold(sy, pc.height, MODE, GENERAL_ROWS) * pc.width +
                   fold(sx, pc.width, MODE, GENERAL_COLUMNS)];
     if (MODE == CONSTANT) {
-        v = (outside(sy, pc.height) || outside(sx, pc.width)) ? uintBitsToFloat(pc.cval) : v;
+        bool past = outside(sy, pc.height) || (!OWN_COLUMN && outside(sx, pc.width));
+        v = past ? uintBitsToFloat(pc.cval) : v;
     }
     return v;
 }
@@ -75,9 +82,17 @@ float pixel(int sy, int sx) {
 // kernel's order.
 void add_to(inout float acc, int r, int j, int kx, float v) {
     int ky = j - r;
-    if (r < ROWS && ky >= 0 && ky < KH) {
+    if (r < ROWS && ky >= 0 && ky < KH && kept(ky * KW + kx)) {
         acc += tap(ky * KW + kx, v);
     }
+}
+
+// LOOP: tap t of the kernel, in its row-major order, for the one pixel of
+// the invocation.
+void take(int t, int y0, int xc) {
+    int ky = t / KW;
+    int kx = t - ky * KW;
+    acc0 += tap(t, pixel(y0 + ky - LEFT_Y, xc + kx - LEFT_X));
 }
 
 void add(int j, int kx, float v) {
@@ -126,10 +141,14 @@ void main() {
         load_to(acc6, 6, y0, xc);
         load_to(acc7, 7, y0, xc);
     } else if (LOOPED) {
-        [[dont_unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {
-            [[dont_unroll]] for (int kx = 0; kx < KW; kx++) {
-                add(j, kx, pixel(y0 + j - LEFT_Y, xc + kx - LEFT_X));
+        // CHUNK taps at a time, then the rest.
+        [[dont_unroll]] for (int c = 0; c < TAPS / CHUNK; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK; i++) {
+                take(c * CHUNK + i, y0, xc);
             }
+        }
+        [[unroll]] for (int i = 0; i < TAPS % CHUNK; i++) {
+            take(TAPS / CHUNK * CHUNK + i, y0, xc);
         }
     } else {
         [[unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {

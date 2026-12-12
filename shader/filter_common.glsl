@@ -1,6 +1,6 @@
 // filter_common.glsl -- what filter_y.comp and filter_x.comp share. Not a
 // shader of its own: each includes it after declaring its buffers, its push
-// constants, MODE, TAPS, SKIPPED and FLIPPED.
+// constants, MODE, MASK_LO, MASK_HI, TAPS, SKIPPED, FLIPPED and MASKED.
 //
 // Everything that tells one call from another is a specialization constant
 // (src/core/gpu_image_core.h, "Passes"): the mode, the flags and the
@@ -15,6 +15,13 @@
 // the array goes through memory. With the sums in an array, each tap read
 // its sum from memory, added to it, wrote it back and waited for the write.
 // So each sum is a variable of its own.
+//
+// And the unrolled code must fit in the registers of 4 threads. When it does
+// not, V3D's compiler rolls the loops up again rather than run 2 threads, and
+// then each tap waits for its read before the next. So the passes that
+// would need the most registers -- a kernel larger than the image, mode
+// constant, weights the shader must test -- are a loop of CHUNK unrolled
+// taps instead (LOOP), as is a kernel too large to unroll.
 
 // The modes: gpu_img_mode, and SciPy's NI_ExtendMode.
 const uint NEAREST = 0u;
@@ -29,7 +36,11 @@ const uint FLIP = 2u;        // take the weights in reverse order (convolve)
 const uint COPY = 4u;        // copy the input (filter_y)
 const uint GENERAL_Y = 8u;   // a tap reaches more than a period past the top or the bottom
 const uint GENERAL_X = 16u;  // the same past the left or the right
-const uint LOOP = 32u;       // the taps are a loop: the kernel is too large to unroll
+const uint LOOP = 32u;       // the taps are a loop of CHUNK unrolled taps, one pixel an invocation
+const uint MASK = 64u;       // MASK_LO and MASK_HI give the weights SKIP leaves out
+
+// The taps that LOOP unrolls at a time: their reads overlap.
+const int CHUNK = 8;
 
 // s mod p for p > 0, in 0 .. p - 1, also for a negative s. GLSL leaves %
 // undefined for negative operands, so it only sees non-negative ones.
@@ -73,8 +84,9 @@ int fold(int s, int n, uint mode, bool general) {
     return clamp(r, 0, n - 1);
 }
 
+// One comparison: a negative s, as uint, is above any n.
 bool outside(int s, int n) {
-    return s < 0 || s >= n;
+    return uint(s) >= uint(n);
 }
 
 // SciPy's correlate leaves out a weight w with |w| <= DBL_EPSILON (2^-52),
@@ -85,6 +97,17 @@ bool used(uint bits) {
     return m > 0x25800000u && m <= 0x7f800000u;
 }
 
+// Whether tap k, in the order a correlation takes the weights, is in the
+// sum at all. With MASKED the core has seen the weights (an Array) and given
+// one bit for each, so a tap SKIP leaves out is not in the compiled code.
+// Without, every tap is, and tap() tests the weight as the shader runs (a
+// GPU::SFloat kernel, which the host does not read).
+bool kept(int k) {
+    int i = FLIPPED ? TAPS - 1 - k : k;
+    uint word = i < 32 ? MASK_LO : MASK_HI;
+    return !MASKED || ((word >> uint(i & 31)) & 1u) != 0u;
+}
+
 // Weight k of the kernel times v, in the order a correlation takes the
 // weights. A weight left out gives +0.0, which leaves the sum as it is: the
 // sum starts at +0.0 and so is never -0.0, and NaN or infinity times the
@@ -92,7 +115,7 @@ bool used(uint bits) {
 float tap(int k, float v) {
     uint bits = weights[FLIPPED ? TAPS - 1 - k : k];
     float p = uintBitsToFloat(bits) * v;
-    return (SKIPPED && !used(bits)) ? 0.0 : p;
+    return (SKIPPED && !MASKED && !used(bits)) ? 0.0 : p;
 }
 
 // The sum as the result. SciPy's correlate and convolve (SKIPPED) start

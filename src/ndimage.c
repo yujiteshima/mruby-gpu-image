@@ -477,7 +477,7 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
     gpu_rt_buffer_shape(mrb, wbuf, wshape);
     kh = (long)wshape[0];
     kw_ = (long)wshape[1];
-    if (gpu_img_correlate_pass(1, 1, kh, kw_, origin[0], origin[1], convolve, mode, cval, 1, &pass) < 0) {
+    if (gpu_img_correlate_pass(1, 1, kh, kw_, origin[0], origin[1], convolve, mode, cval, 1, NULL, &pass) < 0) {
       core_raise(mrb, fn);
     }
   }
@@ -492,7 +492,7 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
     }
     kw_ = (long)RARRAY_LEN(row0);
     /* The extents and the origins, before the numbers are read. */
-    if (gpu_img_correlate_pass(1, 1, kh, kw_, origin[0], origin[1], convolve, mode, cval, 1, &pass) < 0) {
+    if (gpu_img_correlate_pass(1, 1, kh, kw_, origin[0], origin[1], convolve, mode, cval, 1, NULL, &pass) < 0) {
       core_raise(mrb, fn);
     }
     w = (double *)scratch(mrb, (size_t)kh * (size_t)kw_ * sizeof(double));
@@ -522,7 +522,7 @@ static mrb_value correlate_or_convolve(mrb_state *mrb, long convolve) {
     gpu_rt_device_info info;
     gpu_rt_context_info(mrb, ctx, &info);
     if (gpu_img_correlate_pass(shape[0], shape[1], kh, kw_, origin[0], origin[1], convolve, mode, cval,
-                               info.max_workgroups, &pass) < 0) {
+                               info.max_workgroups, words, &pass) < 0) {
       core_raise(mrb, fn);
     }
   }

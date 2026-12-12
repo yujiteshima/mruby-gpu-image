@@ -119,7 +119,7 @@ typedef enum gpu_img_shader {
   GPU_IMG_SHADER_ZOOM     = 2
 } gpu_img_shader;
 
-#define GPU_IMG_MAX_SPEC 8
+#define GPU_IMG_MAX_SPEC 9
 
 typedef struct gpu_img_pass {
   uint32_t shader;                   /* gpu_img_shader */
@@ -140,6 +140,8 @@ enum {
   GPU_IMG_SPEC_LEFT_Y = 4,
   GPU_IMG_SPEC_LEFT_X = 5,
   GPU_IMG_SPEC_ROWS   = 6,
+  GPU_IMG_SPEC_Y_MASK_LO = 7,   /* with GPU_IMG_FILTER_MASK: bit i of the 64 is set */
+  GPU_IMG_SPEC_Y_MASK_HI = 8,   /* when weight i is in the sum */
   GPU_IMG_SPEC_Y_COUNT
 };
 /* filter_x: MODE and FLAGS as above, then */
@@ -147,6 +149,8 @@ enum {
   GPU_IMG_SPEC_K    = 2,
   GPU_IMG_SPEC_LEFT = 3,
   GPU_IMG_SPEC_COLS = 4,
+  GPU_IMG_SPEC_X_MASK_LO = 5,
+  GPU_IMG_SPEC_X_MASK_HI = 6,
   GPU_IMG_SPEC_X_COUNT
 };
 /* zoom: */
@@ -165,21 +169,35 @@ enum {
 #define GPU_IMG_FILTER_GENERAL_Y 8u    /* a tap reaches more than one period past the top
                                         * or the bottom, so a row's index needs a division */
 #define GPU_IMG_FILTER_GENERAL_X 16u   /* the same for the columns */
-#define GPU_IMG_FILTER_LOOP      32u   /* the taps are a loop, not unrolled: the kernel
-                                        * has more than GPU_IMG_UNROLL_TAPS weights */
+#define GPU_IMG_FILTER_LOOP      32u   /* the taps are a loop of 8 unrolled taps, and an
+                                        * invocation makes one pixel (see below) */
+#define GPU_IMG_FILTER_MASK      64u   /* with SKIP: the spec constants MASK_LO and MASK_HI
+                                        * give the weights left out, so that the shader
+                                        * need not test them */
 
-/* The most weights of a kernel whose taps the shader unrolls. */
+/* The most weights of a kernel whose taps the shader unrolls all. */
 #define GPU_IMG_UNROLL_TAPS 64L
+
+/* A pass is LOOP, rather than unrolled, when its kernel has more than
+ * GPU_IMG_UNROLL_TAPS weights, or when unrolled it would need more
+ * registers than 4 threads of V3D have: a kernel larger than the image
+ * (GENERAL), weights the shader must test (SKIP without MASK: a GPU::SFloat
+ * kernel), and mode constant unless GPU_IMG_CONSTANT_LOOP is 0. V3D's
+ * compiler rolls up the loops of a shader that does not fit, and then each
+ * tap waits for its read (README.md, "Design"). */
+#ifndef GPU_IMG_CONSTANT_LOOP
+#define GPU_IMG_CONSTANT_LOOP 1
+#endif
 
 /* How many pixels an invocation makes, 1 to 8: filter_y with a kernel of
  * one column, and with one of more columns and at most 9 weights (one
- * pixel with more); filter_x; zoom; the copy. A build may set other values
- * (-DGPU_IMG_FILTER_Y_ROWS=8) to measure them. */
+ * pixel with more); filter_x; zoom; the copy. LOOP makes one. A build may
+ * set other values (-DGPU_IMG_FILTER_Y_ROWS=8) to measure them. */
 #ifndef GPU_IMG_FILTER_Y_ROWS
 #define GPU_IMG_FILTER_Y_ROWS 4L
 #endif
 #ifndef GPU_IMG_FILTER_2D_ROWS
-#define GPU_IMG_FILTER_2D_ROWS 2L
+#define GPU_IMG_FILTER_2D_ROWS 1L
 #endif
 #ifndef GPU_IMG_FILTER_X_COLS
 #define GPU_IMG_FILTER_X_COLS 4L
@@ -264,13 +282,16 @@ long gpu_img_copy_pass(long height, long width, uint32_t max_groups_x, gpu_img_p
  * the two axes, and a filter's `mode`. As in SciPy, an origin must be
  * between -(k / 2) and (k - 1) / 2 for a kernel of extent k, and convolve
  * flips the kernel in both axes, negates the origins and moves the origin of
- * an axis of even extent one more pixel. Returns 0, or -1 with an
- * ArgumentError (origin, cval) or a ShapeError (extents, the image)
- * recorded. With a 1 x 1 image it checks the kernel and the arguments
- * alone. */
+ * an axis of even extent one more pixel. `weights` are the kernel's float32
+ * bits from gpu_img_correlate_weights, for the pass to leave out the taps
+ * of the weights left out (GPU_IMG_FILTER_MASK); NULL when the host does not
+ * have them (a GPU::SFloat kernel), and the shader tests each weight. Returns
+ * 0, or -1 with an ArgumentError (origin, cval) or a ShapeError (extents,
+ * the image) recorded. With a 1 x 1 image it checks the kernel and the
+ * arguments alone. */
 long gpu_img_correlate_pass(long height, long width, long kh, long kw, long origin_y,
                             long origin_x, long convolve, long mode, double cval,
-                            uint32_t max_groups_x, gpu_img_pass *pass);
+                            uint32_t max_groups_x, const uint32_t *weights, gpu_img_pass *pass);
 
 /* `count` weights, given as double, as the float32 bits the shader reads
  * with GPU_IMG_FILTER_SKIP: a weight SciPy leaves out (|w| <= DBL_EPSILON,

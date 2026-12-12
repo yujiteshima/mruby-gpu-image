@@ -23,7 +23,9 @@ layout(constant_id = 0) const uint MODE = 2u;
 layout(constant_id = 1) const uint FLAGS = 0u;
 layout(constant_id = 2) const int K = 1;      // the kernel's columns
 layout(constant_id = 3) const int LEFT = 0;   // tap k of output x reads input x + k - LEFT
-layout(constant_id = 4) const int COLS = 1;   // 1 to 8
+layout(constant_id = 4) const int COLS = 1;   // 1 to 8; 1 with LOOP
+layout(constant_id = 5) const uint MASK_LO = 0u;   // with MASK: bit i of the two is set when
+layout(constant_id = 6) const uint MASK_HI = 0u;   // weight i is in the sum, for i < 64
 
 layout(set = 0, binding = 0) readonly  buffer Src     { float src[]; };    // [height, width]
 layout(set = 0, binding = 1) writeonly buffer Dst     { float dst[]; };    // [height, width]
@@ -39,6 +41,7 @@ layout(push_constant) uniform PushConstants {
 const int TAPS = K;
 const bool SKIPPED = (FLAGS & 1u) != 0u;
 const bool FLIPPED = (FLAGS & 2u) != 0u;
+const bool MASKED = (FLAGS & 64u) != 0u;
 
 #include "filter_common.glsl"
 
@@ -63,9 +66,14 @@ float pixel(int row, int sx) {
 // is acc.
 void add_to(inout float acc, int c, int j, float v) {
     int k = j - c;
-    if (c < COLS && k >= 0 && k < K) {
+    if (c < COLS && k >= 0 && k < K && kept(k)) {
         acc += tap(k, v);
     }
+}
+
+// LOOP: tap k of the kernel for the one pixel of the invocation.
+void take(int k, int row, int x0) {
+    acc0 += tap(k, pixel(row, x0 + k - LEFT));
 }
 
 void add(int j, float v) {
@@ -93,8 +101,14 @@ void main() {
     // The invocations past the last column read pixels fold() keeps inside
     // the row, and store nothing.
     if (LOOPED) {
-        [[dont_unroll]] for (int j = 0; j < K + COLS - 1; j++) {
-            add(j, pixel(row, x0 + j - LEFT));
+        // CHUNK taps at a time, then the rest.
+        [[dont_unroll]] for (int c = 0; c < K / CHUNK; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK; i++) {
+                take(c * CHUNK + i, row, x0);
+            }
+        }
+        [[unroll]] for (int i = 0; i < K % CHUNK; i++) {
+            take(K / CHUNK * CHUNK + i, row, x0);
         }
     } else {
         [[unroll]] for (int j = 0; j < K + COLS - 1; j++) {
