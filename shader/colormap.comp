@@ -1,0 +1,65 @@
+#version 450
+
+// colormap: float32 values -> RGB bytes, through a 256-entry table.
+//
+// The shader does no arithmetic on the values. The host works out, for each
+// table entry, the smallest float that gets it (src/colormap.c), and the
+// shader finds a value's entry by comparing. The comparisons are on the bits
+// of the floats, as integers, so every device gives the same entry, and no
+// value, finite or not, can lead outside the table.
+//
+// One invocation handles four pixels, which are exactly three 32-bit words
+// of the output (12 bytes), so no two invocations write the same word and the
+// uint8 output needs no 8-bit storage access.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly  buffer Src { uint src[]; };  // n float32 values, as their bits
+layout(set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };  // 3n bytes, as words
+// table[0..255]    the colormap; one entry is r | g << 8 | b << 16
+// table[256]       the color of NaN
+// table[256 + k]   for k = 1..255: the key of the smallest value that gets
+//                  entry k or a later one. The keys never decrease.
+layout(set = 0, binding = 2) readonly  buffer Table { uint table[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;   // pixels
+} pc;
+
+uint color(uint i) {
+    if (i >= pc.n) return 0u;
+    uint bits = src[i];
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return table[256];   // NaN
+
+    // The key of a float: an integer that orders as the floats do, from
+    // -infinity to +infinity.
+    uint key = (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+
+    // The entry is the largest k whose threshold is at most the key, or 0.
+    uint lo = 0u, hi = 255u;
+    for (int step = 0; step < 8; step++) {
+        uint mid = (lo + hi + 1u) >> 1;
+        if (key >= table[256u + mid]) lo = mid; else hi = mid - 1u;
+    }
+    return table[lo];
+}
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;   // pixels 4q .. 4q+3, words 3q .. 3q+2
+    uint p = q * 4u;
+    if (p >= pc.n) return;
+
+    uint c0 = color(p);
+    uint c1 = color(p + 1u);
+    uint c2 = color(p + 2u);
+    uint c3 = color(p + 3u);
+
+    // Bytes r0 g0 b0 r1 | g1 b1 r2 g2 | b2 r3 g3 b3. The buffer's memory is
+    // a whole number of words, so only whole words past the last byte are
+    // left out.
+    uint w     = q * 3u;
+    uint words = (pc.n * 3u + 3u) / 4u;
+    dst[w] = c0 | (c1 << 24);
+    if (w + 1u < words) dst[w + 1u] = (c1 >> 8) | (c2 << 16);
+    if (w + 2u < words) dst[w + 2u] = (c2 >> 16) | (c3 << 8);
+}
