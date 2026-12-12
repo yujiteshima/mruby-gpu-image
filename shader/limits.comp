@@ -1,0 +1,75 @@
+#version 450
+
+// limits: the smallest and the largest finite value of a float32 array, for
+// a colormap whose limits were not given (src/colormap.c).
+//
+// The values are compared as keys: the integers that order as the floats do,
+// as in colormap.comp. So there is no float arithmetic here either, and every
+// device finds the same two values. NaN and the infinities are left out.
+//
+// One workgroup reduces 1024 elements to one pair, the smallest key and the
+// largest: each of its 64 invocations takes 16 elements, and the 64 results
+// are reduced in shared memory. The pairs of one dispatch are the elements of
+// the next, until one pair is left:
+//
+//   pc.pairs == 0   src is n float32 values, as their bits
+//   pc.pairs == 1   src is n pairs
+//
+// A pair with nothing in it is (0xffffffff, 0): no key of a finite value is
+// either, so "no finite value" stays smallest > largest to the end.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly  buffer Src { uint src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };   // one pair for each workgroup
+
+layout(push_constant) uniform PushConstants {
+    uint n;       // elements of src
+    uint pairs;   // whether they are pairs
+} pc;
+
+const uint PER_INVOCATION = 16u;
+
+shared uint smallest[64];
+shared uint largest[64];
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint base = gl_GlobalInvocationID.x * PER_INVOCATION;
+    uint lo = 0xffffffffu;
+    uint hi = 0u;
+
+    for (uint k = 0u; k < PER_INVOCATION; k++) {
+        uint i = base + k;
+        if (i >= pc.n) break;
+        if (pc.pairs != 0u) {
+            lo = min(lo, src[2u * i]);
+            hi = max(hi, src[2u * i + 1u]);
+        }
+        else {
+            uint bits = src[i];
+            if ((bits & 0x7fffffffu) < 0x7f800000u) {   // finite
+                uint key = (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+                lo = min(lo, key);
+                hi = max(hi, key);
+            }
+        }
+    }
+    smallest[tid] = lo;
+    largest[tid]  = hi;
+    barrier();
+
+    // Tree reduction within the workgroup.
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            smallest[tid] = min(smallest[tid], smallest[tid + s]);
+            largest[tid]  = max(largest[tid], largest[tid + s]);
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        dst[2u * gl_WorkGroupID.x]      = smallest[0];
+        dst[2u * gl_WorkGroupID.x + 1u] = largest[0];
+    }
+}

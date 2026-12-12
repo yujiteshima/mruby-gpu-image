@@ -239,6 +239,22 @@ jobs:
           echo "spirv-val ($SPIRV_TARGET_ENV): $count modules, $failed rejected" >> "$GITHUB_STEP_SUMMARY"
           [ "$failed" -eq 0 ]
 
+  # Not part of the template: this gem's own check. shader/thresholds.glsl,
+  # which makes the colormap's table on the GPU with integers, is also C, and
+  # tools/check_thresholds.c compares its tables with the host's float64
+  # arithmetic.
+  thresholds:
+    name: Check the thresholds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare shader/thresholds.glsl with the host's arithmetic
+        run: |
+          cc -O2 -Wall -Wextra -o "$RUNNER_TEMP/check_thresholds" tools/check_thresholds.c -lm
+          "$RUNNER_TEMP/check_thresholds" 20000 | tee -a "$GITHUB_STEP_SUMMARY"
+
   test:
     name: ${{ matrix.suite.name }} (mruby ${{ matrix.mruby }}, ${{ matrix.os }})
     needs: suites

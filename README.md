@@ -61,9 +61,9 @@ The names, `vmin` and `vmax` are matplotlib's, and the result is what matplotlib
 - With `vmin == vmax`, **every** value gets the first color, NaN and infinity too. This is matplotlib's rule: `Normalize` gives 0 for everything then.
 - `vmin > vmax` raises `ArgumentError`, also when one of them came from the data. So does a limit that is not a finite float32 value (beyond ±3.4e38): the values are float32.
 
-**The entries are exactly matplotlib's**, also for a value that sits on the boundary between two entries, or one float32 step from it, and on every device. The arithmetic above is done on the host, the way matplotlib 3.9 with NumPy 2 does it for a float32 array (each of the two steps of `Normalize` in float64, rounded to float32). The GPU only compares; see [Design](#the-colormap-is-one-dispatch). Checked against matplotlib on 148,904 values in 130 cases, most of them on boundaries and next to them: no pixel differs. Two things are not matplotlib's: `:gray`'s bytes (below), and NaN being black instead of transparent.
+**The entries are exactly matplotlib's**, also for a value that sits on the boundary between two entries, or one float32 step from it, and on every device. The arithmetic above is done the way matplotlib 3.9 with NumPy 2 does it for a float32 array (each of the two steps of `Normalize` in float64, rounded to float32), once for each entry and not for each value: on the host for limits that were given, and on the GPU, with integers, for limits taken from the data. For the values the GPU only compares; see [Design](#the-colormap-is-one-dispatch). Checked against matplotlib on 148,904 values in 130 cases, most of them on boundaries and next to them: no pixel differs. Two things are not matplotlib's: `:gray`'s bytes (below), and NaN being black instead of transparent.
 
-Give both limits when you can. Finding them reads the values on the host, which waits for the GPU and copies the array; with both given, `colormap` only records one dispatch.
+With both limits given, `colormap` records one dispatch. With neither, it records three for an image of up to 1024 pixels, four up to 1024 × 1024 and five above that (the others find the limits and make the table), and still reads nothing: the GPU finds the limits, in the batch of the dispatches that make the values. See [The limits are found on the GPU](#the-limits-are-found-on-the-gpu). Only with one limit given and one omitted does the host read the values, which waits for the GPU and copies the array: the limit that was given may be on the wrong side of the data, and that error is raised by the call.
 
 An image may have at most `GPU.info[:max_workgroups] * 256` pixels, which is what one dispatch can cover; a larger one raises `ArgumentError`. On the Raspberry Pi 5 (V3D) that is 16,776,960 pixels, just under 4096×4096. mruby-gpu-narray has the same limit for its element-wise operations.
 
@@ -101,6 +101,18 @@ That has three effects:
 
 The buffer for the last colormap and limits is kept, so frames colored with fixed limits share it. Other limits make a new one, which costs about 0.1 ms on an Apple M-series machine.
 
+### The limits are found on the GPU
+
+Without `vmin:` and `vmax:`, the limits are the smallest and the largest finite value of the array. The host does not look for them: reading the array would end the batch in the middle of a frame, and scanning the 256×256 values of a frame of Example 1 takes 1.6 ms on a Raspberry Pi 5. Two to four more dispatches go into the batch, before the colormap's:
+
+1. [shader/limits.comp](shader/limits.comp) reduces every 1024 values to one pair, the smallest and the largest. It compares the same integer keys as the colormap, and leaves NaN and infinity out.
+2. The same shader reduces the pairs, until one is left. An image of up to 1024 pixels is done after step 1, one of up to 1024 × 1024 pixels needs this once, and a larger one twice.
+3. [shader/limits_table.comp](shader/limits_table.comp) writes the thresholds of the 255 entries, and the color of NaN, into the table, from that pair.
+
+The third step is the arithmetic that the host does for limits that were given, and it has to give the same thresholds, bit for bit. The host uses float64, which a GPU may not have (the Raspberry Pi 5's does not), and GLSL does not promise IEEE 754 rounding for a division. So [shader/thresholds.glsl](shader/thresholds.glsl) does it on 32-bit integers: it finds the smallest float32 difference `d` that reaches an entry from a 128-bit product, rounded up, and then the smallest value whose difference from `vmin` is `d` by bisection, with the float64 subtraction and its rounding done on integers. The file's first comment has the argument.
+
+The buffers of the reduction and one table for each colormap are kept between calls. Each call's dispatches write them again, and dispatches run in the order they were recorded, so a colormap that still waits in the batch reads its own limits.
+
 The output is a uint8 array, and not every device has 8-bit storage access (`storage_8bit` in `GPU.info[:features]`). The shader therefore writes the output as 32-bit words, which works everywhere: one invocation handles four pixels, which are exactly three words, so no two invocations write the same word.
 
 The tables of viridis, magma, inferno and plasma are matplotlib's ([`_cm_listed.py`](https://github.com/matplotlib/matplotlib/blob/v3.10.0/lib/matplotlib/_cm_listed.py), version 3.10.0). Their authors, Nathaniel J. Smith, Stefan van der Walt and Eric Firing, released them under [CC0](https://creativecommons.org/publicdomain/zero/1.0/). [tools/gen_colormaps.rb](tools/gen_colormaps.rb) writes [src/colormap_data.h](src/colormap_data.h) from that file. A byte is `floor(255 v)`, as in matplotlib. `gray` is not a table: entry `i` is `[i, i, i]`. matplotlib's own gray is one less for some entries, because it computes `i / 255 * 255` in floating point and cuts the result off.
@@ -133,7 +145,7 @@ The encoder's output depends only on the pixels and is the same on every platfor
 - mruby 3.4 or 4.0.
 - mruby-gpu-runtime and mruby-gpu-narray. The build fetches them from GitHub unless `build_config.rb` already lists them.
 
-Building needs no shader compiler: the shader's SPIR-V is committed as a header. `glslangValidator` is needed only to change the shader.
+Building needs no shader compiler: the shaders' SPIR-V is committed as headers. `glslangValidator` is needed only to change a shader.
 
 ## Build
 
@@ -170,9 +182,18 @@ python3 tools/check_png.py --sips    # also decodes each file with macOS's Image
 
 [tools/check_png.py](tools/check_png.py) makes each image's pixels from the same formula as the test script. With `--matplotlib` (in a virtual environment that has matplotlib) it takes viridis from matplotlib instead of from this gem's table. After a change to the encoder, `mruby test/image_test.rb --write-references` writes the files again; check them with the script before committing them.
 
-### Changing the shader
+### Changing a shader
 
-Edit `shader/colormap.comp`, run `make -C shader` with glslang 16.6.0, and commit the `.comp` and `src/shader/colormap_spv.h` together. CI makes the header again and fails if it differs from the commit.
+Edit the file in `shader/`, run `make -C shader` with glslang 16.6.0, and commit the source and its header in `src/shader/` together. CI makes the headers again and fails if they differ from the commit.
+
+[shader/thresholds.glsl](shader/thresholds.glsl), which `limits_table.comp` includes, is written in the part of GLSL that is also C. After a change to it, compare its tables with the host's arithmetic:
+
+```sh
+cc -O2 -o /tmp/check_thresholds tools/check_thresholds.c -lm
+/tmp/check_thresholds            # 50000 random pairs of limits and the hard ones; give a count for more
+```
+
+It prints the number of pairs it compared and exits with 1 if a table differs. CI runs it with 20000 pairs. The test script compares the same tables on the device, through `colormap`, for fewer limits.
 
 ## Verified on
 
