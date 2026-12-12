@@ -2,39 +2,46 @@
 
 // colormap: float32 values -> RGB bytes, through a 256-entry table.
 //
+// The shader does no arithmetic on the values. The host works out, for each
+// table entry, the smallest float that gets it (src/colormap.c), and the
+// shader finds a value's entry by comparing. The comparisons are on the bits
+// of the floats, as integers, so every device gives the same entry, and no
+// value, finite or not, can lead outside the table.
+//
 // One invocation handles four pixels, which are exactly three 32-bit words
 // of the output (12 bytes), so no two invocations write the same word and the
 // uint8 output needs no 8-bit storage access.
 
 layout(local_size_x = 64) in;
 
-layout(set = 0, binding = 0) readonly  buffer Src { float src[]; };  // n values
-layout(set = 0, binding = 1) writeonly buffer Dst { uint  dst[]; };  // 3n bytes, as words
-// Entries 0..255 are the colormap and entry 256 is the color of NaN. One
-// entry is r | g << 8 | b << 16.
-layout(set = 0, binding = 2) readonly  buffer Lut { uint  lut[]; };
+layout(set = 0, binding = 0) readonly  buffer Src { uint src[]; };  // n float32 values, as their bits
+layout(set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };  // 3n bytes, as words
+// table[0..255]    the colormap; one entry is r | g << 8 | b << 16
+// table[256]       the color of NaN
+// table[256 + k]   for k = 1..255: the key of the smallest value that gets
+//                  entry k or a later one. The keys never decrease.
+layout(set = 0, binding = 2) readonly  buffer Table { uint table[]; };
 
 layout(push_constant) uniform PushConstants {
-    uint  n;      // pixels
-    float vmin;   // the value of the first table entry
-    float range;  // vmax - vmin; 0 sends every finite value to the first entry
+    uint n;   // pixels
 } pc;
 
 uint color(uint i) {
     if (i >= pc.n) return 0u;
-    float x = src[i];
+    uint bits = src[i];
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return table[256];   // NaN
 
-    // NaN and infinity are found from the bits, not with isnan() and isinf():
-    // a driver that compiles with fast math may drop those.
-    uint bits = floatBitsToUint(x);
-    uint mag  = bits & 0x7fffffffu;
-    if (mag > 0x7f800000u) return lut[256];                               // NaN
-    if (mag == 0x7f800000u) return lut[(bits >> 31) != 0u ? 0u : 255u];   // -inf, +inf
+    // The key of a float: an integer that orders as the floats do, from
+    // -infinity to +infinity.
+    uint key = (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 
-    // matplotlib: Normalize, then Colormap.__call__ with N = 256. A value
-    // below vmin gets the first entry, and vmax and above get the last.
-    float t = pc.range > 0.0 ? (x - pc.vmin) / pc.range : 0.0;
-    return lut[uint(clamp(t * 256.0, 0.0, 255.0))];
+    // The entry is the largest k whose threshold is at most the key, or 0.
+    uint lo = 0u, hi = 255u;
+    for (int step = 0; step < 8; step++) {
+        uint mid = (lo + hi + 1u) >> 1;
+        if (key >= table[256u + mid]) lo = mid; else hi = mid - 1u;
+    }
+    return table[lo];
 }
 
 void main() {

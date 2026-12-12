@@ -56,11 +56,16 @@ The names, `vmin` and `vmax` are matplotlib's, and the result is what matplotlib
 - A value is scaled to `t = (value - vmin) / (vmax - vmin)` and gets entry `floor(256 t)` of the colormap's 256 colors. `vmax` itself gets the last entry.
 - A value below `vmin` gets the first color, and a value above `vmax` the last one. `-Infinity` and `Infinity` are treated the same way.
 - **NaN becomes black**, `[0, 0, 0]`. matplotlib's default "bad" color is black with alpha 0, and an RGB image has no alpha.
-- A limit that is omitted, or `nil`, is taken from the data: `vmin` is the smallest finite value and `vmax` the largest, as in `imshow`. NaN and infinity are skipped. If no value is finite, the limits are 0 and 1.
-- With `vmin == vmax`, every finite value gets the first color.
-- `vmin > vmax` raises `ArgumentError`, also when one of them came from the data.
+- A limit that is omitted, or `nil`, is taken from the data: `vmin` is the smallest finite value and `vmax` the largest, as in `imshow`. NaN and infinity are skipped.
+- If the array has no finite value, or no value at all, an omitted `vmin` is 0 and an omitted `vmax` is 1. If the limit that was given is on the wrong side of that (`vmin: 2`, or `vmax: -1`), the omitted one takes its value, so this case never raises.
+- With `vmin == vmax`, **every** value gets the first color, NaN and infinity too. This is matplotlib's rule: `Normalize` gives 0 for everything then.
+- `vmin > vmax` raises `ArgumentError`, also when one of them came from the data. So does a limit that is not a finite float32 value (beyond ±3.4e38): the values are float32.
+
+**The entries are exactly matplotlib's**, also for a value that sits on the boundary between two entries, or one float32 step from it, and on every device. The arithmetic above is done on the host, the way matplotlib 3.9 with NumPy 2 does it for a float32 array (each of the two steps of `Normalize` in float64, rounded to float32). The GPU only compares; see [Design](#the-colormap-is-one-dispatch). Checked against matplotlib on 148,904 values in 130 cases, most of them on boundaries and next to them: no pixel differs. Two things are not matplotlib's: `:gray`'s bytes (below), and NaN being black instead of transparent.
 
 Give both limits when you can. Finding them reads the values on the host, which waits for the GPU and copies the array; with both given, `colormap` only records one dispatch.
+
+An image may have at most `GPU.info[:max_workgroups] * 256` pixels, which is what one dispatch can cover; a larger one raises `ArgumentError`. On the Raspberry Pi 5 (V3D) that is 16,776,960 pixels, just under 4096×4096. mruby-gpu-narray has the same limit for its element-wise operations.
 
 Errors: `TypeError` for anything but a float32 array, `GPU::ShapeError` unless it has two dimensions, `ArgumentError` for an unknown name.
 
@@ -73,17 +78,28 @@ png = GPU::Image.encode_png(rgb)        # => the same bytes, as a String
 
 The file is an 8-bit grayscale PNG for the shape `[height, width]`, and an 8-bit RGB PNG for `[height, width, 3]`. An existing file is replaced.
 
+Two limits to know:
+
+- **A failed write can leave a cut-off file.** `write_png` opens the path itself for writing, so if the write then fails (a full disk, say), what is left is a truncated file, and an earlier file of that name is gone. It does not write to a temporary file and rename it, because the path may be something that must not be replaced, such as `/dev/stdout` or a FIFO. A program that needs the old file to survive can write to another name and rename it.
+- **Where mruby limits the length of a String, large images cannot be encoded.** The encoder's memory is three Strings, so that the garbage collector frees them whatever happens. mruby caps a String at 1 MiB by default (`MRB_STR_LENGTH_MAX`) on every platform but Linux, macOS, FreeBSD and OpenBSD. There, `encode_png` and `write_png` raise `ArgumentError` ("string too long") for an image of more than about 780 kB of pixels, which is about 510×510 RGB or 880×880 gray. Build mruby with a larger `MRB_STR_LENGTH_MAX`, or 0 for no cap, to lift it.
+
 Errors: `TypeError` for anything but a uint8 array, `GPU::ShapeError` for any other shape or an extent of 0. A file that cannot be written raises the `SystemCallError` for the reason (`Errno::ENOENT`, ...) in a build with mruby-errno, which the `default` gembox has, and a `RuntimeError` otherwise.
 
 ## Design
 
 ### The colormap is one dispatch
 
-[shader/colormap.comp](shader/colormap.comp) normalizes a value, looks it up, and writes three bytes. The colormap is a table of 256 colors in a small GPU buffer, one per colormap, created when the colormap is first used. So one pipeline serves every colormap, and a new one is only a table.
+[shader/colormap.comp](shader/colormap.comp) finds a value's entry in a table of 256 colors and writes three bytes. It does no arithmetic on the value. Before the dispatch, the host works out for each entry the smallest float32 that gets it: matplotlib's arithmetic, done 255 × 32 times instead of once for each pixel. The shader then finds the entry with eight comparisons. It compares the bits of the floats as integers, in an order that is the order of the floats.
+
+That has three effects:
+
+- The result does not depend on how a device rounds a division. Every device gives the same entry, and it is matplotlib's.
+- No value can lead outside the table: not NaN, not infinity, and not limits at the ends of the float32 range. NaN is found from its bits, not with `isnan()`, which a driver that compiles with fast math may drop.
+- One pipeline serves every colormap and every pair of limits. The colors and the thresholds are one 2 kB buffer.
+
+The buffer for the last colormap and limits is kept, so frames colored with fixed limits share it. Other limits make a new one, which costs about 0.1 ms on an Apple M-series machine.
 
 The output is a uint8 array, and not every device has 8-bit storage access (`storage_8bit` in `GPU.info[:features]`). The shader therefore writes the output as 32-bit words, which works everywhere: one invocation handles four pixels, which are exactly three words, so no two invocations write the same word.
-
-NaN and infinity are found from the bits of the float, not with `isnan()`: a driver that compiles with fast math may drop that test.
 
 The tables of viridis, magma, inferno and plasma are matplotlib's ([`_cm_listed.py`](https://github.com/matplotlib/matplotlib/blob/v3.10.0/lib/matplotlib/_cm_listed.py), version 3.10.0). Their authors, Nathaniel J. Smith, Stefan van der Walt and Eric Firing, released them under [CC0](https://creativecommons.org/publicdomain/zero/1.0/). [tools/gen_colormaps.rb](tools/gen_colormaps.rb) writes [src/colormap_data.h](src/colormap_data.h) from that file. A byte is `floor(255 v)`, as in matplotlib. `gray` is not a table: entry `i` is `[i, i, i]`. matplotlib's own gray is one less for some entries, because it computes `i / 255 * 255` in floating point and cuts the result off.
 
@@ -94,9 +110,9 @@ PNG needs zlib's format, and the gem should not need a system library. A PNG who
 - each row gets the PNG filter (None, Sub, Up, Average or Paeth) whose result has the smallest sum of absolute values, the heuristic the PNG specification recommends;
 - an LZ77 matcher finds repeats in the 32 kB window;
 - the result is written with deflate's **fixed Huffman codes**, which need no code tables to be built or sent;
-- if that comes out larger than the data, as it does for noise, the data is stored instead. A file is then its pixels, one filter byte for each row, and under 100 bytes more.
+- if that comes out larger than the data, as it does for noise, the data is stored instead. A file is then its pixels, one filter byte for each row, 5 bytes for each 65535 bytes of those, and 63 bytes more.
 
-That is about 400 lines of C, with CRC-32 and Adler-32. On a 256×256 viridis image of a smooth function it writes 58 kB, 29% of the pixels, in 6 ms on an Apple M-series CPU. zlib's dynamic Huffman codes would be smaller still; that can be added later without changing the API.
+That is about 400 lines of C, with CRC-32 and Adler-32. On a 256×256 viridis image of a smooth function it writes 58 kB, 29% of the pixels, in 5 ms on an Apple M-series CPU. zlib's dynamic Huffman codes would be smaller still; that can be added later without changing the API.
 
 The encoder's output depends only on the pixels and is the same on every platform, so the tests compare whole files with [test/reference](test/reference).
 

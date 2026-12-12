@@ -14,7 +14,7 @@ Every function below is also a method of the array: `a.colormap(:viridis, vmin: 
 
 | Python | mruby-gpu-image | Notes |
 |---|---|---|
-| `matplotlib.colormaps['viridis'](Normalize(vmin, vmax)(a), bytes=True)[..., :3]` | `GPU::Image.colormap(a, :viridis, vmin: vmin, vmax: vmax)` | The same bytes: entry `floor(256 t)` of 256, values outside the limits get the first or the last color. The result is `[height, width, 3]`; matplotlib's has a fourth channel, alpha. Computed on the GPU. |
+| `matplotlib.colormaps['viridis'](Normalize(vmin, vmax)(a), bytes=True)[..., :3]` | `GPU::Image.colormap(a, :viridis, vmin: vmin, vmax: vmax)` | The same bytes, also for values on the boundary between two entries, on every device: the host does matplotlib's arithmetic (matplotlib 3.9 with NumPy 2, float32 input) and the GPU only compares. Entry `floor(256 t)` of 256; values outside the limits get the first or the last color. The result is `[height, width, 3]`; matplotlib's has a fourth channel, alpha. Computed on the GPU. |
 | `matplotlib.colormaps['viridis'](Normalize()(a), bytes=True)[..., :3]` | `GPU::Image.colormap(a)` | viridis is the default, as in matplotlib. Without limits, both take the smallest and the largest value. This gem skips NaN and infinity when it looks for them, as `imshow` does; `Normalize()` alone does not. |
 | `Normalize(vmin=0)(a)` | `GPU::Image.colormap(a, vmin: 0)` | One limit given, the other from the data. |
 | `matplotlib.colormaps['gray']`, `['magma']`, `['inferno']`, `['plasma']` | `:gray`, `:magma`, `:inferno`, `:plasma` | The names are matplotlib's. `GPU::Image.colormaps` lists them. `:gray` is exactly `[i, i, i]` for entry `i`; matplotlib's gray is one less for some entries, a rounding effect. |
@@ -22,7 +22,8 @@ Every function below is also a method of the array: `a.colormap(:viridis, vmin: 
 | `cmap.set_bad('black')` | (always) | NaN becomes `[0, 0, 0]`. matplotlib's default is black with alpha 0, which is black once the alpha channel is dropped. The color cannot be changed yet. |
 | `cmap.set_under(...)`, `cmap.set_over(...)` | not available | Values outside the limits always get the first or the last color, matplotlib's default. |
 | `matplotlib.colormaps['viridis_r']` | not available | No reversed colormaps yet. |
-| `Normalize(vmin, vmax)` with `vmin > vmax` raises `ValueError` | raises `ArgumentError` | |
+| `Normalize(vmin, vmax)` with `vmin > vmax` raises `ValueError` | raises `ArgumentError` | A limit beyond the float32 range (±3.4e38) raises `ArgumentError` too; matplotlib computes with it and gives infinity or NaN. |
+| `Normalize(3, 3)(a)` is 0 everywhere | `GPU::Image.colormap(a, vmin: 3, vmax: 3)` | Every value gets the first color, NaN and infinity too, as in matplotlib. |
 | `LogNorm`, `PowerNorm`, ... | not available | Scale the array first, with mruby-gpu-narray. |
 
 ## PNG output

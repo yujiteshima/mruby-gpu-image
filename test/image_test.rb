@@ -268,6 +268,55 @@ else
                [0, 0, 0] + VIRIDIS_255 + VIRIDIS_0,
                bytes(GPU::Image.colormap(none)))
 
+  # ---- colormap: limits no float32 can hold, and ranges at the ends of float32 ----
+  quarter = sfloat([1, 4], [0.0, 0.25, 0.5, 1.0])
+  assert_raise("vmin beyond float32 -> ArgumentError", ArgumentError) { GPU::Image.colormap(quarter, :gray, vmin: -1.0e39, vmax: 1) }
+  assert_raise("vmax beyond float32 -> ArgumentError", ArgumentError) { GPU::Image.colormap(quarter, :gray, vmin: 0, vmax: 1.0e39) }
+  assert_equal("a range smaller than any float32: above vmin is the last entry",
+               [0, 255, 255, 255].flat_map { |v| [v, v, v] },
+               bytes(GPU::Image.colormap(quarter, :gray, vmin: 0, vmax: 1.0e-50)))
+  wide = sfloat([1, 5], [-3.0e38, -1.0e38, 0.0, 1.0e38, 3.0e38])
+  assert_equal("values more than the largest float32 apart, limits from the data",
+               [0, 85, 128, 255, 255].flat_map { |v| [v, v, v] }, bytes(GPU::Image.colormap(wide, :gray)))
+  assert_equal("and with the same limits given",
+               [0, 85, 128, 255, 255].flat_map { |v| [v, v, v] },
+               bytes(GPU::Image.colormap(wide, :gray, vmin: -3.0e38, vmax: 3.0e38)))
+
+  # ---- colormap: values on and next to the boundaries between entries ----
+  # 0.1 to 0.7 is a range that is not a power of two. The entries are what
+  # matplotlib gives; the device does not compute them, it only compares.
+  edges = sfloat([1, 6], [0.1, 0.10234375, 0.24765626, 0.4, 0.69765627, 0.7])
+  assert_equal("values at boundaries of [0.1, 0.7] get matplotlib's entries",
+               [0, 1, 63, 128, 255, 255].flat_map { |v| [v, v, v] },
+               bytes(GPU::Image.colormap(edges, :gray, vmin: 0.1, vmax: 0.7)))
+
+  # ---- colormap: nothing to take a limit from ----
+  assert_equal("an empty array with only vmin", [0, 5, 3], GPU::Image.colormap(sfloat([0, 5], []), vmin: 0.5).shape)
+  assert_equal("an empty array with vmin above 1", [0, 5, 3], GPU::Image.colormap(sfloat([0, 5], []), vmin: 5).shape)
+  assert_equal("an empty array with vmax below 0", [0, 5, 3], GPU::Image.colormap(sfloat([0, 5], []), vmax: -1).shape)
+  assert_equal("no finite value and vmin: 0.5: the limits are 0.5 and 1",
+               [0, 0, 0] + VIRIDIS_255 + VIRIDIS_0, bytes(GPU::Image.colormap(none, vmin: 0.5)))
+  assert_equal("no finite value and vmin: 2: the limits are both 2, so everything is the first entry",
+               VIRIDIS_0 * 3, bytes(GPU::Image.colormap(none, vmin: 2)))
+
+  # ---- colormap: vmin == vmax, as matplotlib ----
+  assert_equal("vmin == vmax: NaN and infinity get the first entry too", VIRIDIS_0 * 4,
+               bytes(GPU::Image.colormap(sfloat([1, 4], [nan, inf, -inf, 3.0]), :viridis, vmin: 3, vmax: 3)))
+
+  # ---- colormap: the table follows the limits and the colormap ----
+  # One table is kept between calls; these calls change what it is for, with
+  # dispatches that use the earlier tables still waiting.
+  GPU.sync
+  kept = [GPU::Image.colormap(quarter, :gray, vmin: 0, vmax: 1),
+          GPU::Image.colormap(quarter, :gray, vmin: 0, vmax: 2),
+          GPU::Image.colormap(quarter, :magma, vmin: 0, vmax: 2),
+          GPU::Image.colormap(quarter, :gray, vmin: 0, vmax: 1),
+          GPU::Image.colormap(quarter, :gray, vmin: 0, vmax: 1)]
+  assert_true("five colormaps wait, none has run", GPU.pending == 5, "pending = #{GPU.pending}")
+  assert_equal("each result has its own limits and colormap",
+               [[0, 64, 128, 255], [0, 32, 64, 128], [0, 28, 80, 182], [0, 64, 128, 255], [0, 64, 128, 255]],
+               kept.map { |rgb| rgb[0, true, 0].to_a })   # the red channel
+
   # ---- colormap: every pixel count, across the output's 32-bit words ----
   # Pixel i gets entry 0, 128 or 255 by i % 3, so a byte in the wrong place shows.
   three = [VIRIDIS_0, VIRIDIS_128, VIRIDIS_255]

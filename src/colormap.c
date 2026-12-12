@@ -1,15 +1,18 @@
 /* colormap.c -- GPU::Image.colormap: values to RGB bytes, on the GPU.
  *
- * One dispatch of shader/colormap.comp normalizes each value, looks it up in
- * a table of 256 colors and writes three bytes. The table is a small GPU
- * buffer, one per colormap, created the first time the colormap is used.
+ * One dispatch of shader/colormap.comp finds each value's entry in a table of
+ * 256 colors and writes three bytes. The arithmetic that decides the entry,
+ * matplotlib's Normalize and Colormap, is done here on the host, once for
+ * each entry instead of once for each value: the host finds the smallest
+ * float that gets each entry, and the shader only compares. So the result
+ * does not depend on how a device rounds, and it is matplotlib's.
  *
- * The rules follow matplotlib's Normalize and Colormap; README.md, "Design",
- * lists them.
+ * README.md, "Design", lists the rules.
  */
 #include "image_internal.h"
 #include "colormap_data.h"
 #include "shader/colormap_spv.h"
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -17,9 +20,11 @@
 #define GROUP_SIZE 64u
 #define PIXELS_PER_INVOCATION 4u
 
-/* The table has one more entry than the colormap: the color of NaN. */
-#define LUT_ENTRIES 257
-#define LUT_NAN 256
+/* The table the shader reads: the 256 colors, the color of NaN, and the
+ * thresholds of entries 1 to 255. */
+#define TABLE_NAN 256
+#define TABLE_THRESHOLDS 256   /* the threshold of entry k is at TABLE_THRESHOLDS + k */
+#define TABLE_WORDS 512
 
 /* What NaN becomes: black. matplotlib's default "bad" color is (0, 0, 0)
  * with alpha 0, and an RGB image has no alpha. */
@@ -41,27 +46,71 @@ static const colormap_def colormap_defs[] = {
 #define COLORMAP_COUNT ((int)(sizeof(colormap_defs) / sizeof(colormap_defs[0])))
 #define DEFAULT_COLORMAP 1   /* viridis, as in matplotlib */
 
+/* What a table is made for. */
+typedef struct {
+  int    colormap;
+  double vmin, vmax;
+} table_key;
+
 /* Like mruby-gpu-narray's pipelines, these belong to the one device of the
- * process. The gem's final gives them back. */
+ * process. The gem's final gives them back.
+ *
+ * One table is kept, for the colormap and the limits of the last call, so
+ * that frames colored with fixed limits share it. `table_ready` is set only
+ * after the table is filled: a buffer whose filling failed is never used. */
 static gpu_rt_pipeline *colormap_pipe;
-static gpu_rt_buffer   *colormap_luts[sizeof(colormap_defs) / sizeof(colormap_defs[0])];
+static gpu_rt_buffer   *table_buf;
+static mrb_bool         table_ready;
+static table_key        table_for;
 
 void image_colormap_final(mrb_state *mrb) {
-  for (int i = 0; i < COLORMAP_COUNT; i++) {
-    if (colormap_luts[i]) gpu_rt_buffer_release(mrb, colormap_luts[i]);
-    colormap_luts[i] = NULL;
-  }
+  if (table_buf) gpu_rt_buffer_release(mrb, table_buf);
+  table_buf = NULL;
+  table_ready = FALSE;
   gpu_rt_pipeline_release(mrb, colormap_pipe);   /* NULL is ignored */
   colormap_pipe = NULL;
 }
 
-static gpu_rt_buffer *colormap_lut(mrb_state *mrb, gpu_rt_context *ctx, int index) {
-  const colormap_def *def = &colormap_defs[index];
-  gpu_rt_buffer *buf;
-  uint32_t words[LUT_ENTRIES];
-  void *mem;
+/* The key of a float: an integer that orders as the floats do, from
+ * -infinity to +infinity. shader/colormap.comp makes the same key. */
+static uint32_t key_of(float x) {
+  uint32_t bits;
+  memcpy(&bits, &x, sizeof(bits));
+  return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
+}
 
-  if (colormap_luts[index]) return colormap_luts[index];
+static float float_of(uint32_t key) {
+  uint32_t bits = (key & 0x80000000u) ? key & 0x7fffffffu : ~key;
+  float x;
+  memcpy(&x, &bits, sizeof(x));
+  return x;
+}
+
+/* The table entry of `x`, which is not NaN, for vmin < vmax: what matplotlib
+ * 3.9 with NumPy 2 computes for a float32 array, step by step.
+ *
+ *   Normalize:  result -= vmin;  result /= (vmax - vmin)
+ *   Colormap:   xa *= 256;  xa == 256 becomes 255;  below 0 is the first
+ *               entry, 256 and above the last;  the rest is cut off
+ *
+ * The array is float32 and matplotlib makes the limits float64, also when
+ * they are values of the array. So NumPy computes each of the two steps of
+ * Normalize in float64 and rounds its result to float32, and the last step
+ * is float32. The volatile variables keep each rounding where NumPy has it. */
+static uint32_t entry_of(float x, const table_key *k) {
+  volatile float d = (float)((double)x - k->vmin);
+  volatile float t = (float)((double)d / (k->vmax - k->vmin));
+  volatile float s = t * 256.0f;
+
+  if (s == 256.0f) return 255;
+  if (s < 0.0f) return 0;
+  if (s >= 256.0f) return 255;
+  return (uint32_t)s;   /* 0 <= s < 256, and never NaN: the range is finite and not 0 */
+}
+
+/* Fill `words` with the table for `k`. */
+static void table_fill(uint32_t words[TABLE_WORDS], const table_key *k) {
+  const colormap_def *def = &colormap_defs[k->colormap];
 
   for (uint32_t i = 0; i < 256; i++) {
     if (def->rgb) {
@@ -72,22 +121,69 @@ static gpu_rt_buffer *colormap_lut(mrb_state *mrb, gpu_rt_context *ctx, int inde
       words[i] = i * 0x010101u;
     }
   }
-  words[LUT_NAN] = NAN_COLOR;
 
+  if (k->vmin == k->vmax) {
+    /* matplotlib's Normalize gives 0 for every value then, NaN and infinity
+     * too: all get the first entry. No key reaches these thresholds. */
+    words[TABLE_NAN] = words[0];
+    for (uint32_t e = 1; e < 256; e++) words[TABLE_THRESHOLDS + e] = 0xFFFFFFFFu;
+    return;
+  }
+
+  words[TABLE_NAN] = NAN_COLOR;
+  /* The entry never decreases as the value grows, -infinity gets entry 0 and
+   * +infinity entry 255, so each entry's threshold is found by bisection
+   * over the keys. `lo` only moves up from one entry to the next. */
+  {
+    uint32_t lo = key_of(-INFINITY);
+    const uint32_t top = key_of(INFINITY);
+    for (uint32_t e = 1; e < 256; e++) {
+      uint32_t below = lo, at = top;   /* entry_of(below) < e <= entry_of(at) */
+      while (at - below > 1) {
+        uint32_t mid = below + (at - below) / 2;
+        if (entry_of(float_of(mid), k) >= e) at = mid; else below = mid;
+      }
+      words[TABLE_THRESHOLDS + e] = at;
+      lo = below;
+    }
+  }
+}
+
+/* The table for `k` as a GPU buffer: the one kept from the last call if it
+ * was made for the same colormap and limits, or a new one. */
+static gpu_rt_buffer *colormap_table(mrb_state *mrb, gpu_rt_context *ctx, const table_key *k) {
+  uint32_t words[TABLE_WORDS];
+  void *mem;
+
+  if (table_ready && table_for.colormap == k->colormap && table_for.vmin == k->vmin &&
+      table_for.vmax == k->vmax) {
+    return table_buf;
+  }
+
+  /* Dispatches already recorded may still read the old table, so it is not
+   * written again: it is released, which frees it once they have run, and a
+   * new one is made. */
+  table_ready = FALSE;
+  if (table_buf) gpu_rt_buffer_release(mrb, table_buf);
+  table_buf = NULL;
+
+  table_fill(words, k);
   {
     gpu_rt_buffer_desc desc = {
       .usage = GPU_RT_BUFFER_STORAGE,
       .dtype = GPU_RT_DTYPE_INT32,
-      .ndim = 1, .shape = { LUT_ENTRIES },
+      .ndim = 1, .shape = { TABLE_WORDS },
     };
-    buf = gpu_rt_buffer_create(mrb, ctx, &desc);
+    table_buf = gpu_rt_buffer_create(mrb, ctx, &desc);
   }
-  /* Keep it before mapping: if the mapping raises, the final still frees it. */
-  colormap_luts[index] = buf;
-  mem = gpu_rt_buffer_map(mrb, buf);
+  /* If the mapping raises, table_ready stays FALSE, and the next call
+   * releases this buffer and starts again. */
+  mem = gpu_rt_buffer_map(mrb, table_buf);
   memcpy(mem, words, sizeof(words));
-  gpu_rt_buffer_unmap(mrb, buf);
-  return buf;
+  gpu_rt_buffer_unmap(mrb, table_buf);
+  table_for = *k;
+  table_ready = TRUE;
+  return table_buf;
 }
 
 static int colormap_index(mrb_state *mrb, mrb_value name) {
@@ -130,8 +226,9 @@ static mrb_bool limit_arg(mrb_state *mrb, mrb_value v, const char *name, double 
     mrb_raisef(mrb, E_TYPE_ERROR, "%s must be a number or nil, got %C", name,
                mrb_obj_class(mrb, v));
   }
-  if (!isfinite(*out)) {
-    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%s must be finite, got %f", name, *out);
+  /* The values are float32, so a limit no float32 can hold is a mistake. */
+  if (!isfinite(*out) || fabs(*out) > (double)FLT_MAX) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%s must be a finite float32 value, got %f", name, *out);
   }
   return TRUE;
 }
@@ -150,7 +247,8 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
   mrb_value kw_values[2];
   const mrb_kwargs kw = { 2, 0, kw_names, kw_values, NULL };
   gpu_rt_context *ctx;
-  gpu_rt_buffer *src, *dst, *lut;
+  gpu_rt_buffer *src, *dst, *table;
+  table_key key;
   struct RClass *uint8;
   uint32_t shape[GPU_RT_MAX_DIMS];
   size_t n;
@@ -178,24 +276,36 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
   /* A limit that was not given is the smallest or the largest finite value,
    * as in matplotlib's imshow. This reads the values on the host, so it
    * waits for the dispatches that write them. */
-  if ((!has_vmin || !has_vmax) && n > 0) {
-    const float *values = (const float *)gpu_rt_buffer_map(mrb, src);
+  if (!has_vmin || !has_vmax) {
     float lo = INFINITY, hi = -INFINITY;
-    for (size_t i = 0; i < n; i++) {
-      float x = values[i];
-      if (!isfinite(x)) continue;
-      if (x < lo) lo = x;
-      if (x > hi) hi = x;
+    if (n > 0) {
+      const float *values = (const float *)gpu_rt_buffer_map(mrb, src);
+      for (size_t i = 0; i < n; i++) {
+        float x = values[i];
+        if (!isfinite(x)) continue;
+        if (x < lo) lo = x;
+        if (x > hi) hi = x;
+      }
+      gpu_rt_buffer_unmap(mrb, src);
     }
-    gpu_rt_buffer_unmap(mrb, src);
-    if (lo > hi) { lo = 0.0f; hi = 1.0f; }   /* no finite value at all */
-    if (!has_vmin) vmin = (double)lo;
-    if (!has_vmax) vmax = (double)hi;
+    if (lo > hi) {
+      /* No finite value, or no value at all: 0 and 1, moved if the limit that
+       * was given is on the wrong side, so that this is never an error. */
+      if (!has_vmin) vmin = has_vmax && vmax < 0.0 ? vmax : 0.0;
+      if (!has_vmax) vmax = has_vmin && vmin > 1.0 ? vmin : 1.0;
+    }
+    else {
+      if (!has_vmin) vmin = (double)lo;
+      if (!has_vmax) vmax = (double)hi;
+    }
   }
   if (vmin > vmax) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "vmin (%f) must not be greater than vmax (%f)",
                vmin, vmax);
   }
+  key.colormap = index;
+  key.vmin = vmin;
+  key.vmax = vmax;
 
   ctx = gpu_rt_context_get(mrb);
   /* The class of the result comes from mruby-gpu-narray. */
@@ -213,20 +323,18 @@ mrb_value image_colormap(mrb_state *mrb, mrb_value self) {
   result = gpu_rt_buffer_wrap(mrb, uint8, dst);
   if (n == 0) return result;
 
-  lut = colormap_lut(mrb, ctx, index);
+  table = colormap_table(mrb, ctx, &key);
   if (!colormap_pipe) {
-    gpu_rt_layout layout = { .storage_buffers = 3, .push_constant_size = 12 };
+    gpu_rt_layout layout = { .storage_buffers = 3, .push_constant_size = 4 };
     colormap_pipe = gpu_rt_pipeline_create(mrb, ctx, image_colormap_spv,
                                            sizeof(image_colormap_spv), &layout,
                                            "colormap", NULL);
   }
 
   {
-    struct { uint32_t n; float vmin; float range; } pc = {
-      (uint32_t)n, (float)vmin, (float)(vmax - vmin)
-    };
+    uint32_t pc = (uint32_t)n;
     size_t invocations = (n + PIXELS_PER_INVOCATION - 1) / PIXELS_PER_INVOCATION;
-    gpu_rt_buffer *bufs[3] = { src, dst, lut };
+    gpu_rt_buffer *bufs[3] = { src, dst, table };
     gpu_rt_dispatch_desc d = {
       .pipeline = colormap_pipe,
       .buffers = bufs, .buffer_count = 3,
