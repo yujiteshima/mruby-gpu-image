@@ -2,7 +2,7 @@ MRuby::Gem::Specification.new('mruby-gpu-image') do |spec|
   spec.license = 'MIT'
   spec.authors = 'Yuji Teshima'
   spec.version = '0.1.0'
-  spec.summary = 'Image processing for mruby on the GPU: colormaps and PNG output'
+  spec.summary = 'Image processing for mruby on the GPU: filters, zoom, colormaps and PNG output'
 
   # Neither gem is on mgem-list yet, so they come from GitHub unless the build
   # configuration already lists them (for example from a local path). Name the
@@ -16,12 +16,21 @@ MRuby::Gem::Specification.new('mruby-gpu-image') do |spec|
   spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
   spec.add_dependency 'mruby-gpu-narray', github: 'yujiteshima/mruby-gpu-narray', branch: 'main'
 
+  # The core: plain C in src/core/, with no mruby header (mruby-gpu-runtime's
+  # docs/spinel.md). mruby compiles only src/*.c by itself, so the core's
+  # files are added here, and src/ndimage.c finds gpu_image_core.h on the
+  # include path.
+  spec.cc.include_paths << File.join(dir, 'src/core')
+  spec.objs += Dir.glob(File.join(dir, 'src/core/*.c')).map do |f|
+    objfile(f.relative_path_from(dir).pathmap("#{build_dir}/%X"))
+  end
+
   # No library of its own: the Vulkan loader, the one link dependency, comes
   # with mruby-gpu-runtime. The PNG encoder is in src/png.c and needs no zlib
   # or libpng, and files are written with C stdio, so mruby-io is not needed.
 
   # The shaders need nothing here. Their SPIR-V is committed as headers
-  # (src/shader/*_spv.h, written by `make -C shader`), and src/colormap.c
-  # includes them, so the build runs no glslang and the binary reads no
-  # shader file. See shader/Makefile.
+  # (src/shader/*_spv.h, written by `make -C shader`), and src/colormap.c and
+  # src/ndimage.c include them, so the build runs no glslang and the binary
+  # reads no shader file. See shader/Makefile.
 end
