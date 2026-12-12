@@ -1,0 +1,135 @@
+#version 450
+
+// correlate: each output pixel is the sum of a kernel's weights times the
+// input pixels under it. One invocation makes one pixel.
+//
+// It serves gaussian_filter (one dispatch for each axis, with a kernel of
+// one column or one row), correlate and convolve (one dispatch), and the
+// copy gaussian_filter makes when no axis is filtered. src/core/ndimage.c
+// decides everything SciPy decides: the weights, where the kernel sits, and
+// the mode.
+//
+// Past the edges of the image a tap reads what the mode says: the pixel at
+// a mapped index, or cval. A pixel whose kernel lies wholly inside the image
+// skips that work.
+//
+// The sum is in float32. SciPy sums in float64 and rounds once at the end,
+// so the results differ by the rounding of the sum (README.md, "Tolerance").
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly  buffer Src     { float src[]; };    // [height, width]
+layout(set = 0, binding = 1) writeonly buffer Dst     { float dst[]; };    // [height, width]
+layout(set = 0, binding = 2) readonly  buffer Weights { uint weights[]; }; // [kh, kw], float32 bits
+
+// 16 bytes, gpu_img_filter in src/core/gpu_image_core.h. The height is the
+// dispatch's height in groups: one row of pixels for each.
+layout(push_constant) uniform PushConstants {
+    uint width_flags;   // width | flags << 24
+    uint kernel;        // kh | kw << 16
+    uint left;          // left_y | left_x << 16: tap (ky, kx) of output (y, x)
+                        // reads input (y + ky - left_y, x + kx - left_x)
+    uint cval;          // float32 bits
+} pc;
+
+const uint NEAREST = 0u;
+const uint WRAP = 1u;
+const uint REFLECT = 2u;
+const uint MIRROR = 3u;
+const uint CONSTANT = 4u;
+const uint SKIP = 8u;    // leave out weights of magnitude <= 2^-52, and NaN
+const uint FLIP = 16u;   // take the weights in reverse order (convolve)
+const uint COPY = 32u;   // copy the input
+
+// s mod p for p > 0, in 0 .. p - 1, also for a negative s. GLSL leaves %
+// undefined for negative operands, so it only sees non-negative ones.
+int modulo(int s, int p) {
+    return s >= 0 ? s % p : p - 1 - (-(s + 1)) % p;
+}
+
+// The index that index s reads on an axis of n pixels, for the modes that
+// read the image itself; s is outside 0 .. n - 1, maybe far outside.
+int extend(int s, int n, uint mode) {
+    if (mode == NEAREST) return clamp(s, 0, n - 1);
+    if (mode == WRAP) return modulo(s, n);          // period n
+    if (mode == REFLECT) {                          // period 2n, edge pixels repeated
+        int m = modulo(s, 2 * n);
+        return m < n ? m : 2 * n - 1 - m;
+    }
+    if (n == 1) return 0;                           // MIRROR: period 2n - 2
+    int m = modulo(s, 2 * n - 2);
+    return m < n ? m : 2 * n - 2 - m;
+}
+
+// SciPy's correlate leaves out a weight w with |w| <= DBL_EPSILON (2^-52),
+// which leaves out NaN too. In bits: magnitude above 2^-52 and at most
+// infinity's.
+bool used(uint bits) {
+    uint m = bits & 0x7fffffffu;
+    return m > 0x25800000u && m <= 0x7f800000u;
+}
+
+void main() {
+    uint width = pc.width_flags & 0xffffffu;
+    uint flags = pc.width_flags >> 24;
+    uint height = gl_NumWorkGroups.y;
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= width) return;
+    uint o = y * width + x;
+
+    if ((flags & COPY) != 0u) {
+        dst[o] = src[o];
+        return;
+    }
+
+    uint kh = pc.kernel & 0xffffu;
+    uint kw = pc.kernel >> 16;
+    uint mode = flags & 7u;
+    bool skip = (flags & SKIP) != 0u;
+    bool flip = (flags & FLIP) != 0u;
+    float cval = uintBitsToFloat(pc.cval);
+    int w = int(width);
+    int h = int(height);
+    int y0 = int(y) - int(pc.left & 0xffffu);
+    int x0 = int(x) - int(pc.left >> 16);
+    bool inside = y0 >= 0 && y0 + int(kh) <= h && x0 >= 0 && x0 + int(kw) <= w;
+
+    // Weight k of the kernel's kh * kw, in row-major order, is weights[k],
+    // or weights[last - k] when flipped.
+    uint last = kh * kw - 1u;
+    float sum = 0.0;
+    uint k = 0u;
+    if (inside) {
+        for (uint ky = 0u; ky < kh; ky++) {
+            uint row = uint(y0 + int(ky)) * width + uint(x0);
+            for (uint kx = 0u; kx < kw; kx++, k++) {
+                uint bits = weights[flip ? last - k : k];
+                if (skip && !used(bits)) continue;
+                sum += uintBitsToFloat(bits) * src[row + kx];
+            }
+        }
+    } else {
+        for (uint ky = 0u; ky < kh; ky++) {
+            int sy = y0 + int(ky);
+            bool out_y = sy < 0 || sy >= h;
+            if (out_y && mode != CONSTANT) {
+                sy = extend(sy, h, mode);
+                out_y = false;
+            }
+            for (uint kx = 0u; kx < kw; kx++, k++) {
+                uint bits = weights[flip ? last - k : k];
+                if (skip && !used(bits)) continue;
+                int sx = x0 + int(kx);
+                bool out_x = sx < 0 || sx >= w;
+                if (out_x && mode != CONSTANT) {
+                    sx = extend(sx, w, mode);
+                    out_x = false;
+                }
+                float v = (out_y || out_x) ? cval : src[uint(sy) * width + uint(sx)];
+                sum += uintBitsToFloat(bits) * v;
+            }
+        }
+    }
+    dst[o] = sum;
+}

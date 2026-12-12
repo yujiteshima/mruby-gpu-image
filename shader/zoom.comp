@@ -1,0 +1,75 @@
+#version 450
+
+// zoom: each output pixel is interpolated from the input, with a spline of
+// order 0 (the nearest pixel) or 1 (bilinear). One invocation makes one
+// pixel.
+//
+// Zooming is separable: which input rows an output row reads, and with
+// which weights, does not depend on the column, and the other way round.
+// src/core/ndimage.c works that out once for each output row and column, in
+// double precision and the way SciPy does, mode and edges included, and
+// writes it into the table. The shader only reads the table, the four
+// pixels and the four weights. So the pixels chosen are SciPy's on every
+// device, and order 0 copies SciPy's values exactly.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly  buffer Src   { float src[]; };  // [in_height, in_width]
+layout(set = 0, binding = 1) writeonly buffer Dst   { float dst[]; };  // [out_height, out_width]
+// table[0] in_width, table[1] out_width, table[2] out_height, table[3] the
+// order, table[4] cval as float32 bits; then four words for each output row
+// from table[8] and for each output column after them:
+//   the first input index, the second, the first weight, the second weight
+// (the weights as float32 bits). An index of -1 reads cval; -2 in the first
+// index makes the whole row or column cval.
+layout(set = 0, binding = 2) readonly  buffer Table { int table[]; };
+
+const int TAP_CVAL = -1;
+const int OUTSIDE = -2;
+
+float tap(int iy, int ix, uint in_width, float cval) {
+    return (iy < 0 || ix < 0) ? cval : src[uint(iy) * in_width + uint(ix)];
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint in_width = uint(table[0]);
+    uint out_width = uint(table[1]);
+    uint out_height = uint(table[2]);
+    if (x >= out_width || y >= out_height) return;
+    uint order = uint(table[3]);
+    float cval = intBitsToFloat(table[4]);
+    uint ry = 8u + 4u * y;
+    uint rx = 8u + 4u * out_height + 4u * x;
+    uint o = y * out_width + x;
+
+    int iy0 = table[ry];
+    int ix0 = table[rx];
+    if (iy0 == OUTSIDE || ix0 == OUTSIDE) {
+        dst[o] = cval;
+        return;
+    }
+    if (order == 0u) {
+        // SciPy adds the value to 0.0, which turns -0.0 into +0.0 and leaves
+        // every other value as it is. Done on the bits, which no compiler
+        // folds away as it may fold 0.0 + v.
+        float v = tap(iy0, ix0, in_width, cval);
+        dst[o] = floatBitsToUint(v) == 0x80000000u ? 0.0 : v;
+        return;
+    }
+    int iy1 = table[ry + 1u];
+    int ix1 = table[rx + 1u];
+    float wy0 = intBitsToFloat(table[ry + 2u]);
+    float wy1 = intBitsToFloat(table[ry + 3u]);
+    float wx0 = intBitsToFloat(table[rx + 2u]);
+    float wx1 = intBitsToFloat(table[rx + 3u]);
+    // In SciPy's order: each tap times the row's weight, times the column's,
+    // added up row by row. A tap with weight 0 still counts, so NaN or
+    // infinity there gives NaN, as in SciPy.
+    float t = tap(iy0, ix0, in_width, cval) * wy0 * wx0;
+    t += tap(iy0, ix1, in_width, cval) * wy0 * wx1;
+    t += tap(iy1, ix0, in_width, cval) * wy1 * wx0;
+    t += tap(iy1, ix1, in_width, cval) * wy1 * wx1;
+    dst[o] = t;
+}
