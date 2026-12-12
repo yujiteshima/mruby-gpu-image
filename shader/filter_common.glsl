@@ -8,6 +8,13 @@
 // before the shader runs, and the driver compiles the case at hand alone.
 // There is no branch for each pixel or each tap, which V3D, the Raspberry
 // Pi 5's GPU, would run both sides of.
+//
+// Nor is there a local array. V3D's compiler puts an array that is indexed
+// with a variable, such as a loop's counter, in scratch memory, and it does
+// so before it unrolls the loops: so even in an unrolled loop, each use of
+// the array goes through memory. With the sums in an array, each tap read
+// its sum from memory, added to it, wrote it back and waited for the write.
+// So each sum is a variable of its own.
 
 // The modes: gpu_img_mode, and SciPy's NI_ExtendMode.
 const uint NEAREST = 0u;

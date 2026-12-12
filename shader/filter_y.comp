@@ -54,7 +54,11 @@ const bool GENERAL_ROWS = (FLAGS & GENERAL_Y) != 0u;
 const bool GENERAL_COLUMNS = (FLAGS & GENERAL_X) != 0u;
 const bool LOOPED = (FLAGS & LOOP) != 0u;
 
-float acc[8];   // the sums of the ROWS pixels
+// The sums of the ROWS pixels: eight variables, and no array. V3D's compiler
+// puts an array that a loop indexes in scratch memory before it unrolls the
+// loop, and every tap then waits on memory (filter_common.glsl).
+float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
 
 // Input pixel (sy, sx), or what the mode reads there.
 float pixel(int sy, int sx) {
@@ -67,13 +71,38 @@ float pixel(int sy, int sx) {
 }
 
 // v is in row j of the window and column kx of the kernel: it is under tap
-// (j - r, kx) of pixel r. Each pixel adds its taps in the kernel's order.
+// (j - r, kx) of pixel r, whose sum is acc. Each pixel adds its taps in the
+// kernel's order.
+void add_to(inout float acc, int r, int j, int kx, float v) {
+    int ky = j - r;
+    if (r < ROWS && ky >= 0 && ky < KH) {
+        acc += tap(ky * KW + kx, v);
+    }
+}
+
 void add(int j, int kx, float v) {
-    [[unroll]] for (int r = 0; r < ROWS; r++) {
-        int ky = j - r;
-        if (ky >= 0 && ky < KH) {
-            acc[r] += tap(ky * KW + kx, v);
-        }
+    add_to(acc0, 0, j, kx, v);
+    add_to(acc1, 1, j, kx, v);
+    add_to(acc2, 2, j, kx, v);
+    add_to(acc3, 3, j, kx, v);
+    add_to(acc4, 4, j, kx, v);
+    add_to(acc5, 5, j, kx, v);
+    add_to(acc6, 6, j, kx, v);
+    add_to(acc7, 7, j, kx, v);
+}
+
+// The copy: pixel r of the invocation's column, as it is. Rows past the
+// last read the last one.
+void load_to(inout float acc, int r, int y0, int xc) {
+    if (r < ROWS) {
+        acc = src[min(y0 + r, pc.height - 1) * pc.width + xc];
+    }
+}
+
+void store(int r, int x, int y0, float sum) {
+    int y = y0 + r;
+    if (r < ROWS && x < pc.width && y < pc.height) {
+        dst[y * pc.width + x] = finish(sum);
     }
 }
 
@@ -84,13 +113,18 @@ void main() {
     // nothing: no invocation leaves early, so every branch stays uniform.
     int xc = min(x, pc.width - 1);
 
-    [[unroll]] for (int r = 0; r < 8; r++) {
-        acc[r] = 0.0;
-    }
+    // All the loads first, and then the stores: a load may not move past a
+    // store, as the compiler cannot tell that src and dst are different
+    // memory.
     if (COPYING) {
-        [[unroll]] for (int r = 0; r < ROWS; r++) {
-            acc[r] = src[min(y0 + r, pc.height - 1) * pc.width + xc];
-        }
+        load_to(acc0, 0, y0, xc);
+        load_to(acc1, 1, y0, xc);
+        load_to(acc2, 2, y0, xc);
+        load_to(acc3, 3, y0, xc);
+        load_to(acc4, 4, y0, xc);
+        load_to(acc5, 5, y0, xc);
+        load_to(acc6, 6, y0, xc);
+        load_to(acc7, 7, y0, xc);
     } else if (LOOPED) {
         [[dont_unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {
             [[dont_unroll]] for (int kx = 0; kx < KW; kx++) {
@@ -104,11 +138,12 @@ void main() {
             }
         }
     }
-
-    [[unroll]] for (int r = 0; r < ROWS; r++) {
-        int y = y0 + r;
-        if (x < pc.width && y < pc.height) {
-            dst[y * pc.width + x] = finish(acc[r]);
-        }
-    }
+    store(0, x, y0, acc0);
+    store(1, x, y0, acc1);
+    store(2, x, y0, acc2);
+    store(3, x, y0, acc3);
+    store(4, x, y0, acc4);
+    store(5, x, y0, acc5);
+    store(6, x, y0, acc6);
+    store(7, x, y0, acc7);
 }

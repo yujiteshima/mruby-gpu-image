@@ -38,57 +38,80 @@ layout(push_constant) uniform PushConstants {
 
 const int OUTSIDE = -2;
 
+// Output pixel y of the column whose entry is cx. Rows past the last read
+// the last one.
+float interpolate(int y, ivec4 cx, float cval) {
+    ivec4 cy = table[min(y, pc.out_height - 1)];
+    int ix0 = max(cx.x, 0);
+    int ix1 = max(cx.y, 0);
+    int row0 = max(cy.x, 0) * pc.in_width;
+    float v00 = src[row0 + ix0];
+    v00 = (cy.x < 0 || cx.x < 0) ? cval : v00;
+    float t;
+    if (ORDER == 0) {
+        // SciPy adds the value to 0.0, which turns -0.0 into +0.0 and
+        // leaves every other value as it is. Done on the bits, which no
+        // compiler folds away as it may fold 0.0 + v.
+        t = floatBitsToUint(v00) == 0x80000000u ? 0.0 : v00;
+    } else {
+        int row1 = max(cy.y, 0) * pc.in_width;
+        float v01 = src[row0 + ix1];
+        float v10 = src[row1 + ix0];
+        float v11 = src[row1 + ix1];
+        v01 = (cy.x < 0 || cx.y < 0) ? cval : v01;
+        v10 = (cy.y < 0 || cx.x < 0) ? cval : v10;
+        v11 = (cy.y < 0 || cx.y < 0) ? cval : v11;
+        float wx0 = intBitsToFloat(cx.z);
+        float wx1 = intBitsToFloat(cx.w);
+        float wy0 = intBitsToFloat(cy.z);
+        float wy1 = intBitsToFloat(cy.w);
+        // In SciPy's order: each tap times the row's weight, times the
+        // column's, added up row by row. A tap with weight 0 still counts,
+        // so NaN or infinity there gives NaN, as in SciPy.
+        t = v00 * wy0 * wx0;
+        t += v01 * wy0 * wx1;
+        t += v10 * wy1 * wx0;
+        t += v11 * wy1 * wx1;
+    }
+    // Mode constant: a row or column wholly outside the input is cval, as
+    // it is, with no interpolation.
+    return (cy.x == OUTSIDE || cx.x == OUTSIDE) ? cval : t;
+}
+
+void store(int r, int x, int y0, float v) {
+    int y = y0 + r;
+    if (r < ROWS && x < pc.out_width && y < pc.out_height) {
+        dst[y * pc.out_width + x] = v;
+    }
+}
+
 void main() {
     int x = int(gl_GlobalInvocationID.x);
     int y0 = int(gl_WorkGroupID.y) * ROWS;
     float cval = uintBitsToFloat(pc.cval);
-    // The invocations past the last column or row read the last one, and
-    // store nothing.
+    // The invocations past the last column read the last one, and store
+    // nothing.
     ivec4 cx = table[pc.out_height + min(x, pc.out_width - 1)];
-    int ix0 = max(cx.x, 0);
-    int ix1 = max(cx.y, 0);
-    float wx0 = intBitsToFloat(cx.z);
-    float wx1 = intBitsToFloat(cx.w);
-    float result[8];
 
-    [[unroll]] for (int r = 0; r < ROWS; r++) {
-        ivec4 cy = table[min(y0 + r, pc.out_height - 1)];
-        int row0 = max(cy.x, 0) * pc.in_width;
-        float v00 = src[row0 + ix0];
-        v00 = (cy.x < 0 || cx.x < 0) ? cval : v00;
-        float t;
-        if (ORDER == 0) {
-            // SciPy adds the value to 0.0, which turns -0.0 into +0.0 and
-            // leaves every other value as it is. Done on the bits, which no
-            // compiler folds away as it may fold 0.0 + v.
-            t = floatBitsToUint(v00) == 0x80000000u ? 0.0 : v00;
-        } else {
-            int row1 = max(cy.y, 0) * pc.in_width;
-            float v01 = src[row0 + ix1];
-            float v10 = src[row1 + ix0];
-            float v11 = src[row1 + ix1];
-            v01 = (cy.x < 0 || cx.y < 0) ? cval : v01;
-            v10 = (cy.y < 0 || cx.x < 0) ? cval : v10;
-            v11 = (cy.y < 0 || cx.y < 0) ? cval : v11;
-            float wy0 = intBitsToFloat(cy.z);
-            float wy1 = intBitsToFloat(cy.w);
-            // In SciPy's order: each tap times the row's weight, times the
-            // column's, added up row by row. A tap with weight 0 still
-            // counts, so NaN or infinity there gives NaN, as in SciPy.
-            t = v00 * wy0 * wx0;
-            t += v01 * wy0 * wx1;
-            t += v10 * wy1 * wx0;
-            t += v11 * wy1 * wx1;
-        }
-        // Mode constant: a row or column wholly outside the input is cval,
-        // as it is, with no interpolation.
-        result[r] = (cy.x == OUTSIDE || cx.x == OUTSIDE) ? cval : t;
-    }
-
-    [[unroll]] for (int r = 0; r < ROWS; r++) {
-        int y = y0 + r;
-        if (x < pc.out_width && y < pc.out_height) {
-            dst[y * pc.out_width + x] = result[r];
-        }
-    }
+    // All the pixels first, and then the stores: a load may not move past a
+    // store, as the compiler cannot tell that src and dst are different
+    // memory. And eight variables, and no array, which would be in scratch
+    // memory on V3D (filter_common.glsl).
+    float p0 = interpolate(y0, cx, cval);
+    float p1 = 0.0, p2 = 0.0, p3 = 0.0, p4 = 0.0, p5 = 0.0, p6 = 0.0, p7 = 0.0;
+    if (ROWS > 1) p1 = interpolate(y0 + 1, cx, cval);
+    if (ROWS > 2) p2 = interpolate(y0 + 2, cx, cval);
+    if (ROWS > 3) p3 = interpolate(y0 + 3, cx, cval);
+    if (ROWS > 4) p4 = interpolate(y0 + 4, cx, cval);
+    if (ROWS > 5) p5 = interpolate(y0 + 5, cx, cval);
+    if (ROWS > 6) p6 = interpolate(y0 + 6, cx, cval);
+    if (ROWS > 7) p7 = interpolate(y0 + 7, cx, cval);
+    store(0, x, y0, p0);
+    store(1, x, y0, p1);
+    store(2, x, y0, p2);
+    store(3, x, y0, p3);
+    store(4, x, y0, p4);
+    store(5, x, y0, p5);
+    store(6, x, y0, p6);
+    store(7, x, y0, p7);
 }

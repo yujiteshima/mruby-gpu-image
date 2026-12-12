@@ -45,7 +45,10 @@ const bool FLIPPED = (FLAGS & 2u) != 0u;
 const bool GENERAL_COLUMNS = (FLAGS & GENERAL_X) != 0u;
 const bool LOOPED = (FLAGS & LOOP) != 0u;
 
-float acc[8];   // the sums of the COLS pixels
+// The sums of the COLS pixels: eight variables and no array, as in
+// filter_y.comp.
+float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
 
 // Input pixel sx of the row that starts at `row`, or what the mode reads.
 float pixel(int row, int sx) {
@@ -56,13 +59,30 @@ float pixel(int row, int sx) {
     return v;
 }
 
-// v is pixel j of the window: it is under tap j - c of pixel c.
+// v is pixel j of the window: it is under tap j - c of pixel c, whose sum
+// is acc.
+void add_to(inout float acc, int c, int j, float v) {
+    int k = j - c;
+    if (c < COLS && k >= 0 && k < K) {
+        acc += tap(k, v);
+    }
+}
+
 void add(int j, float v) {
-    [[unroll]] for (int c = 0; c < COLS; c++) {
-        int k = j - c;
-        if (k >= 0 && k < K) {
-            acc[c] += tap(k, v);
-        }
+    add_to(acc0, 0, j, v);
+    add_to(acc1, 1, j, v);
+    add_to(acc2, 2, j, v);
+    add_to(acc3, 3, j, v);
+    add_to(acc4, 4, j, v);
+    add_to(acc5, 5, j, v);
+    add_to(acc6, 6, j, v);
+    add_to(acc7, 7, j, v);
+}
+
+void store(int c, int x0, int row, float sum) {
+    int x = x0 + c;
+    if (c < COLS && x < pc.width) {
+        dst[row + x] = finish(sum);
     }
 }
 
@@ -70,9 +90,6 @@ void main() {
     int x0 = int(gl_GlobalInvocationID.x) * COLS;
     int row = int(gl_WorkGroupID.y) * pc.width;   // one row of the image for each row of groups
 
-    [[unroll]] for (int c = 0; c < 8; c++) {
-        acc[c] = 0.0;
-    }
     // The invocations past the last column read pixels fold() keeps inside
     // the row, and store nothing.
     if (LOOPED) {
@@ -85,10 +102,12 @@ void main() {
         }
     }
 
-    [[unroll]] for (int c = 0; c < COLS; c++) {
-        int x = x0 + c;
-        if (x < pc.width) {
-            dst[row + x] = finish(acc[c]);
-        }
-    }
+    store(0, x0, row, acc0);
+    store(1, x0, row, acc1);
+    store(2, x0, row, acc2);
+    store(3, x0, row, acc3);
+    store(4, x0, row, acc4);
+    store(5, x0, row, acc5);
+    store(6, x0, row, acc6);
+    store(7, x0, row, acc7);
 }
