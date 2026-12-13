@@ -84,8 +84,9 @@ long gpu_img_api_version(void);
  * loads. */
 long gpu_img_check_core(void);
 
-/* Give back what the core holds on the device: the pipelines and the kept
- * buffers. Call it before the runtime's core shuts the device down. The next
+/* Give back what the core holds: on the device, the pipelines and the kept
+ * buffers, and on the host, the memory that PNG keeps between calls ("PNG"
+ * below). Call it before the runtime's core shuts the device down. The next
  * call that needs them makes them again. */
 void gpu_img_shutdown(void);
 
@@ -146,7 +147,17 @@ gpu_core_buffer *gpu_img_colormap(gpu_core_buffer *values, long colormap, long f
  * A uint8 image of [height, width] (gray) or [height, width, 3] (RGB), with
  * no extent of 0 and at most 1 GiB of pixels, as an 8-bit PNG file. The
  * pixels are read, which waits for the dispatches that write them. Each
- * function checks the image first. */
+ * function checks the image first.
+ *
+ * gpu_img_png_encode() and gpu_img_png_write() work in host memory that the
+ * core keeps from one call to the next: the pixels, the encoder's work area
+ * and, for gpu_img_png_write(), the file. It grows to the largest image so
+ * far while the three take at most 32 MiB in all; a larger image gets
+ * memory of its own, freed when the call returns. gpu_img_shutdown() frees
+ * the kept memory. When it cannot grow, the call fails with
+ * GPU_CORE_NO_MEMORY and what was kept stays as it was. The kept memory is
+ * process-wide state, as the runtime core's context is: call these
+ * functions from one thread at a time, as the rest of the core. */
 
 /* The most bytes the file of `image` can take, or -1. */
 int64_t gpu_img_png_bound(const gpu_core_buffer *image);
