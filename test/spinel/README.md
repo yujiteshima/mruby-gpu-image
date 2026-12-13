@@ -147,7 +147,9 @@ holds the paths of the machine that made it.
   a limit of the data in `vmin (...) must not be greater than vmax (...)`:
   mruby prints 15 digits and Spinel the shortest that reads back.
   `errors_test.rb` has that error only with limits that print alike, such as
-  2.0. The core's own messages print with `%g`, the same in both.
+  2.0. The core's own messages print with `%g`, the same in both, and a
+  NaN without its sign: `0.0 / 0.0` has the sign bit set on x86-64 in
+  Spinel, and not in mruby.
 - Leave out a wrong number of arguments and an unknown keyword (Spinel
   refuses them when it compiles), and an errno whose text differs between
   systems: writing to a directory is EISDIR on Linux and EEXIST on macOS.

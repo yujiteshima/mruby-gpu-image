@@ -76,6 +76,10 @@ try("sigma 2**64") { GPU::Image.gaussian_filter(img, big) }
 try("sigma of three") { GPU::Image.gaussian_filter(img, [1, 2, 3]) }
 try("sigma -1") { GPU::Image.gaussian_filter(img, -1) }
 try("sigma NaN") { GPU::Image.gaussian_filter(img, 0.0 / 0.0) }
+# The sign bit: mruby's 0.0 / 0.0 is NAN, without it, and C's has it on
+# x86-64, so each form gets one NaN of each sign here. The core prints both
+# as nan.
+try("sigma -NaN") { GPU::Image.gaussian_filter(img, -(0.0 / 0.0)) }
 try("order 1.5") { GPU::Image.gaussian_filter(img, 1.0, order: 1.5) }
 try("order nil") { GPU::Image.gaussian_filter(img, 1.0, order: nil) }
 try("order 2**64") { GPU::Image.gaussian_filter(img, 1.0, order: big) }

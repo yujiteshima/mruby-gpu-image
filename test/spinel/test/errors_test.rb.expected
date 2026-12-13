@@ -49,6 +49,7 @@ sigma 2**64: TypeError: gaussian_filter: sigma must be a number, got Integer
 sigma of three: ArgumentError: gaussian_filter: sigma must be one value, or an Array of two (one for each axis); got an Array of 3
 sigma -1: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got -1
 sigma NaN: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got nan
+sigma -NaN: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got nan
 order 1.5: TypeError: gaussian_filter: order must be an Integer, got Float
 order nil: TypeError: gaussian_filter: order must be an Integer, got NilClass
 order 2**64: TypeError: gaussian_filter: order must be an Integer, got Integer
