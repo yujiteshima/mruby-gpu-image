@@ -721,10 +721,12 @@ else
   end
 
   # NaN where SciPy has NaN, the same infinity, and a finite value within
-  # the tolerance. With a tolerance of 0 the value is SciPy's exactly, the
-  # sign of a zero too. The file's decimals carry 9 digits: 1e-8 of the value
-  # is the text's rounding, not a difference.
-  def ndimage_check(label, got, shape, tol, want)
+  # the tolerance. With `zero_sign` (zoom with order 0, whose values are
+  # SciPy's bit for bit) the sign of a zero is SciPy's too; elsewhere
+  # README.md ("Tolerance") does not promise it, even when the tolerance is
+  # 0. The file's decimals carry 9 digits: 1e-8 of the value is the text's
+  # rounding, not a difference.
+  def ndimage_check(label, got, shape, tol, want, zero_sign)
     return ng(label, "shape #{got.shape.inspect}, SciPy's is #{shape.inspect}") if got.shape != shape
     values = got.to_a.flatten
     worst = 0.0
@@ -741,7 +743,7 @@ else
         d = (g - e).abs
         worst = d if d > worst
         bad = i if d > tol + 1e-8 * e.abs
-        bad = i if tol == 0.0 && e == 0.0 && 1.0 / g != 1.0 / e
+        bad = i if zero_sign && e == 0.0 && 1.0 / g != 1.0 / e
       end
       break if bad
     end
@@ -777,7 +779,7 @@ else
     begin
       got = ndimage_call(sfloat([h, w], values), call)
       ndimage_check(label, got, [expect[1].to_i, expect[2].to_i], expect[3].to_f,
-                    expect[4..-1].map { |s| ndimage_float(s) })
+                    expect[4..-1].map { |s| ndimage_float(s) }, call[0] == "zoom" && call[3] == "0")
     rescue => e
       ng(label, "#{e.class}: #{e.message}")
     end

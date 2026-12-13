@@ -201,6 +201,9 @@ def committed(wr):
     gaussian(wr, 6, 7, 31, [], 1.0, mode="grid-wrap")
     gaussian(wr, 6, 7, 32, [], 1.0, mode="grid-constant", cval=1.5)
     gaussian(wr, 5, 5, 33, [], 0.5, truncate=0.4)       # radius 0: one tap
+    # An odd order with radius 0: axis 1's one weight is 0, so is the
+    # tolerance, and the zeros' signs differ (README.md, "Tolerance").
+    gaussian(wr, 65, 100, 34, [], 6.0, order=5, mode="mirror", cval=2.5, radius=[1, 0])
 
     # ---- zoom ----
     zoom(wr, 5, 3, 40, [], 1.5, 0)                       # [8, 4]: 7.5 -> 8, 4.5 -> 4

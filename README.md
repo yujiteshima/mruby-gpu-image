@@ -137,7 +137,7 @@ The GPU adds in float32, and SciPy in float64, rounding once at the end. For eac
 - 16 × 2⁻²⁴ × M for `zoom` with `order: 1`;
 - 0 for `zoom` with `order: 0`: the values are SciPy's, bit for bit, with -0.0 becoming +0.0 as it does there.
 
-Where SciPy gives NaN the result is NaN, and where it gives an infinity, the same infinity. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes SciPy's results, with these tolerances, for the tests. The committed file has 123 cases. 1,500 random ones had images of 1 to 200 pixels on a side, kernels of up to 9 × 9 and Gaussians of up to 73 taps, with NaN, infinities and -0.0 among the values. On an Apple M6 the largest difference in all of them was 36 % of the bound for `gaussian_filter`, 13 % for `zoom` and 2 % for `correlate` and `convolve`. On a Raspberry Pi 5, in 1,000 of them, it was 36 %, 19 % and 2 %.
+Where SciPy gives NaN the result is NaN, and where it gives an infinity, the same infinity. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes SciPy's results, with these tolerances, for the tests. The committed file has 124 cases. 1,500 random ones had images of 1 to 200 pixels on a side, kernels of up to 9 × 9 and Gaussians of up to 73 taps, with NaN, infinities and -0.0 among the values. On an Apple M6 the largest difference in all of them was 36 % of the bound for `gaussian_filter`, 13 % for `zoom` and 2 % for `correlate` and `convolve`. On a Raspberry Pi 5, in 1,000 of them, it was 36 %, 19 % and 2 %.
 
 Not within the bound:
 
@@ -364,7 +364,7 @@ python3 tools/check_png.py --sips    # also decodes each file with macOS's Image
 
 [tools/check_png.py](tools/check_png.py) makes each image's pixels from the same formula as the test script. With `--matplotlib` (in a virtual environment that has matplotlib) it takes viridis from matplotlib instead of from this gem's table. After a change to the encoder, `mruby test/image_test.rb --write-references` writes the files again; check them with the script before committing them.
 
-`gaussian_filter`, `zoom`, `correlate` and `convolve` are compared with SciPy's results in [test/fixtures/ndimage.txt](test/fixtures/ndimage.txt): 123 cases. They have images of 1 × 1 up to wider than a workgroup, every mode, kernels larger than the image and kernels of more than 64 weights, and NaN, infinities and -0.0 among the values. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes that file in a virtual environment with SciPy. It also writes random cases, which are not committed, for a longer run on a device:
+`gaussian_filter`, `zoom`, `correlate` and `convolve` are compared with SciPy's results in [test/fixtures/ndimage.txt](test/fixtures/ndimage.txt): 124 cases. They have images of 1 × 1 up to wider than a workgroup, every mode, kernels larger than the image and kernels of more than 64 weights, and NaN, infinities and -0.0 among the values. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes that file in a virtual environment with SciPy. It also writes random cases, which are not committed, for a longer run on a device:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install scipy
