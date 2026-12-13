@@ -1,7 +1,7 @@
-/* image.c -- the GPU::Image module of mruby-gpu-image. */
+/* image.c -- the GPU::Image module of mruby-gpu-image: the binding for
+ * mruby of its core (src/core/, gpu_image_core.h). */
 #include "image_internal.h"
 #include <stdio.h>
-#include <string.h>
 
 gpu_rt_buffer *image_array_arg(mrb_state *mrb, mrb_value obj, gpu_rt_dtype dtype,
                                const char *class_name, const char *what) {
@@ -29,26 +29,17 @@ gpu_rt_buffer *image_array_arg(mrb_state *mrb, mrb_value obj, gpu_rt_dtype dtype
   return buf;
 }
 
-mrb_noreturn void image_shape_error(mrb_state *mrb, gpu_rt_buffer *buf,
-                                    const char *what, const char *expected) {
-  uint32_t shape[GPU_RT_MAX_DIMS];
-  uint32_t ndim = gpu_rt_buffer_ndim(mrb, buf);
-  char text[64];
-  int at = 0;
-
-  gpu_rt_buffer_shape(mrb, buf, shape);
-  for (uint32_t i = 0; i < ndim && at < (int)sizeof(text) - 12; i++) {
-    at += snprintf(text + at, sizeof(text) - (size_t)at, "%s%u", i ? ", " : "", (unsigned)shape[i]);
-  }
-  text[at] = '\0';
-  mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
-             "%s must be %s, got shape [%s]", what, expected, text);
-}
-
 void mrb_mruby_gpu_image_gem_init(mrb_state *mrb) {
   struct RClass *gpu, *image;
 
+  /* Written against version 0.1 of the runtime's C API, and against the
+   * runtime's core whose copy is src/core/gpu_core.h. A failure here is
+   * printed too: mruby may not show an exception raised while it opens. */
   gpu_rt_require(mrb, 0, 1);
+  if (gpu_img_check_core() != 0) {
+    fprintf(stderr, "mruby-gpu-image: %s\n", gpu_core_last_error_message());
+    gpu_mrb_raise_last(mrb);
+  }
 
   gpu = mrb_module_get(mrb, "GPU");
   image = mrb_define_module_under(mrb, gpu, "Image");
@@ -67,8 +58,11 @@ void mrb_mruby_gpu_image_gem_init(mrb_state *mrb) {
                              MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
 }
 
+/* mruby runs gem finals in reverse dependency order, so this runs before
+ * mruby-gpu-runtime's final, which drops the batch and tears the device
+ * down: the core gives its pipelines and its kept buffers back while there
+ * is a device. */
 void mrb_mruby_gpu_image_gem_final(mrb_state *mrb) {
-  /* Before the runtime's final, which tears the device down. */
-  image_colormap_final(mrb);
-  image_ndimage_final(mrb);
+  (void)mrb;
+  gpu_img_shutdown();
 }

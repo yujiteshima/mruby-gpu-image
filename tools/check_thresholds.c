@@ -3,7 +3,7 @@
  * shader/thresholds.glsl makes the colormap's table on the GPU, with integer
  * arithmetic, for limits found by shader/limits.comp. It is written in the
  * part of GLSL that is also C, so this program includes it and compares
- * every word it gives with what src/colormap.c computes on the host in
+ * every word it gives with what src/core/colormap.c computes on the host in
  * float64, for many pairs of limits: random ones, and the hard ones (limits
  * next to each other, subnormals, the ends of float32, powers of two).
  *
@@ -28,7 +28,7 @@ typedef struct Wide Wide;
 #undef U64
 
 /* ---- the host: key_of, float_of, entry_of and the bisection of
- * table_fill() in src/colormap.c, unchanged but for the names ---- */
+ * table_fill() in src/core/colormap.c, unchanged but for the names ---- */
 static uint32_t host_key_of(float x) {
   uint32_t bits;
   memcpy(&bits, &x, sizeof(bits));

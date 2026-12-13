@@ -1,7 +1,7 @@
 #version 450
 
 // limits: the smallest and the largest finite value of a float32 array, for
-// a colormap whose limits were not given (src/colormap.c).
+// a colormap whose limits were not given (src/core/colormap.c).
 //
 // The values are compared as keys: the integers that order as the floats do,
 // as in colormap.comp. So there is no float arithmetic here either, and every

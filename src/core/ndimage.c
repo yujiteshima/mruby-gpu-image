@@ -1,4 +1,6 @@
-/* ndimage.c -- see gpu_image_core.h. Plain C: no mruby and no GPU here.
+/* ndimage.c -- the plan of gaussian_filter, correlate, convolve and zoom
+ * (gpu_image_core.h, "The plan"). Plain C, and nothing here touches the
+ * GPU: ndimage_gpu.c dispatches what this file plans.
  *
  * The arithmetic below decides which pixels the GPU reads and with which
  * weights, and it is SciPy's, step by step, in double precision. It must
@@ -27,26 +29,7 @@
 
 #include <float.h>
 #include <math.h>
-#include <stdarg.h>
-#include <stdio.h>
 #include <string.h>
-
-/* ---- Errors ---- */
-
-static long last_kind;
-static char last_message[512];
-
-long gpu_img_fail(long kind, const char *format, ...) {
-  va_list ap;
-  va_start(ap, format);
-  vsnprintf(last_message, sizeof(last_message), format, ap);
-  va_end(ap);
-  last_kind = kind;
-  return -1;
-}
-
-long gpu_img_last_error_kind(void) { return last_kind; }
-const char *gpu_img_last_error_message(void) { return last_message; }
 
 /* ---- Small helpers ---- */
 
@@ -70,9 +53,9 @@ static float to_float(double v) {
 /* cval as float32 bits. NaN and the infinities are fine; a finite value
  * that no float32 holds is a mistake, as in GPU::Image.colormap. */
 static long cval_bits(double cval, uint32_t *out) {
-  *out = 0; /* GCC cannot see that gpu_img_fail() returns -1 */
+  *out = 0; /* GCC cannot see that gpu_core_fail() returns -1 */
   if (isfinite(cval) && fabs(cval) > (double)FLT_MAX) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "cval must be a float32 value, got %g", cval);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "cval must be a float32 value, got %g", cval);
   }
   *out = bits_of(to_float(cval));
   return 0;
@@ -80,15 +63,15 @@ static long cval_bits(double cval, uint32_t *out) {
 
 static long filter_mode_check(long mode) {
   if (mode < GPU_IMG_MODE_NEAREST || mode > GPU_IMG_MODE_CONSTANT) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "mode %ld is not a filter's mode", mode);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "mode %ld is not a filter's mode", mode);
   }
   return 0;
 }
 
 static long width_check(long width) {
   if (width < 0 || width >= GPU_IMG_MAX_WIDTH) {
-    return gpu_img_fail(GPU_IMG_SHAPE, "an image may be at most %ld pixels wide, got %ld",
-                        GPU_IMG_MAX_WIDTH - 1, width);
+    return gpu_core_fail(GPU_CORE_SHAPE, "an image may be at most %ld pixels wide, got %ld",
+                         GPU_IMG_MAX_WIDTH - 1, width);
   }
   return 0;
 }
@@ -145,18 +128,19 @@ static const struct {
 };
 #define MODE_NAME_COUNT ((long)(sizeof(mode_names) / sizeof(mode_names[0])))
 
-long gpu_img_mode_parse(const char *name, long len, long for_filter) {
+long gpu_img_mode_parse(const char *fn, const char *name, int64_t len, long for_filter) {
+  if (!name || len < 0) return gpu_core_fail(GPU_CORE_ARGUMENT, "%s: no name of a mode", fn);
   for (long i = 0; i < MODE_NAME_COUNT; i++) {
     const char *m = mode_names[i].name;
-    long j = 0;
-    if ((long)strlen(m) != len) continue;
+    int64_t j = 0;
+    if ((int64_t)strlen(m) != len) continue;
     while (j < len && (name[j] == m[j] || (name[j] == '_' && m[j] == '-'))) j++;
     if (j == len) return for_filter ? mode_names[i].filter_mode : mode_names[i].mode;
   }
-  return gpu_img_fail(GPU_IMG_ARGUMENT,
-                      "unknown mode \"%.*s\" (the modes are reflect, constant, nearest, mirror, "
-                      "wrap, grid-mirror, grid-constant and grid-wrap)",
-                      (int)(len > 40 ? 40 : len), name);
+  return gpu_core_fail(GPU_CORE_ARGUMENT,
+                       "%s: unknown mode \"%.*s\" (the modes are reflect, constant, nearest, mirror, "
+                       "wrap, grid-mirror, grid-constant and grid-wrap)",
+                       fn, (int)(len > 40 ? 40 : len), name);
 }
 
 const char *gpu_img_mode_name(long mode) {
@@ -181,18 +165,18 @@ long gpu_img_spirv_specialize(uint32_t *words, size_t size, const uint32_t *valu
   uint32_t done = 0;
 
   if (count > GPU_IMG_MAX_SPEC) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "at most %d specialization constants, got %u", GPU_IMG_MAX_SPEC,
-                        (unsigned)count);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "at most %d specialization constants, got %u", GPU_IMG_MAX_SPEC,
+                         (unsigned)count);
   }
   if (size < SPV_HEADER_WORDS || words[0] != SPV_MAGIC) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "not a SPIR-V module");
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "not a SPIR-V module");
   }
   /* OpDecorate %target SpecId <id> names the constants; the OpSpecConstant
    * that defines %target holds the default value, in its fourth word. */
   for (int pass = 0; pass < 2; pass++) {
     for (size_t i = SPV_HEADER_WORDS; i < size;) {
       const uint32_t len = words[i] >> 16, op = words[i] & 0xffffu;
-      if (len == 0 || len > size - i) return gpu_img_fail(GPU_IMG_ARGUMENT, "a malformed SPIR-V module");
+      if (len == 0 || len > size - i) return gpu_core_fail(GPU_CORE_ARGUMENT, "a malformed SPIR-V module");
       if (pass == 0 && op == SPV_OP_DECORATE && len == 4 && words[i + 2] == SPV_DECORATION_SPEC_ID &&
           words[i + 3] < count) {
         target[words[i + 3]] = words[i + 1];
@@ -202,8 +186,8 @@ long gpu_img_spirv_specialize(uint32_t *words, size_t size, const uint32_t *valu
           if (target[c] == 0 || words[i + 2] != target[c]) continue;
           /* A 32-bit integer only: no boolean, and nothing wider. */
           if (op != SPV_OP_SPEC_CONSTANT || len != 4) {
-            return gpu_img_fail(GPU_IMG_ARGUMENT, "specialization constant %u is not a 32-bit integer",
-                                (unsigned)c);
+            return gpu_core_fail(GPU_CORE_ARGUMENT, "specialization constant %u is not a 32-bit integer",
+                                 (unsigned)c);
           }
           words[i + 3] = values[c];
           done |= 1u << c;
@@ -214,7 +198,7 @@ long gpu_img_spirv_specialize(uint32_t *words, size_t size, const uint32_t *valu
   }
   for (uint32_t c = 0; c < count; c++) {
     if (!(done & (1u << c))) {
-      return gpu_img_fail(GPU_IMG_ARGUMENT, "the shader has no specialization constant %u", (unsigned)c);
+      return gpu_core_fail(GPU_CORE_ARGUMENT, "the shader has no specialization constant %u", (unsigned)c);
     }
   }
   return 0;
@@ -225,22 +209,22 @@ long gpu_img_spirv_specialize(uint32_t *words, size_t size, const uint32_t *valu
 long gpu_img_size_check(long height, long width, uint32_t max_groups_x) {
   uint64_t gx;
   if (height <= 0 || width <= 0) {
-    return gpu_img_fail(GPU_IMG_SHAPE, "no dispatch for an empty image [%ld, %ld]", height, width);
+    return gpu_core_fail(GPU_CORE_SHAPE, "no dispatch for an empty image [%ld, %ld]", height, width);
   }
   if ((uint64_t)height * (uint64_t)width > (uint64_t)INT32_MAX) {
-    return gpu_img_fail(GPU_IMG_SHAPE, "an image may have at most %ld pixels, got [%ld, %ld]",
-                        (long)INT32_MAX, height, width);
+    return gpu_core_fail(GPU_CORE_SHAPE, "an image may have at most %ld pixels, got [%ld, %ld]",
+                         (long)INT32_MAX, height, width);
   }
   if (height > GPU_IMG_MAX_HEIGHT) {
-    return gpu_img_fail(GPU_IMG_SHAPE, "an image may have at most %ld rows, got [%ld, %ld]",
-                        GPU_IMG_MAX_HEIGHT, height, width);
+    return gpu_core_fail(GPU_CORE_SHAPE, "an image may have at most %ld rows, got [%ld, %ld]",
+                         GPU_IMG_MAX_HEIGHT, height, width);
   }
   if (width_check(width) < 0) return -1;
   gx = ((uint64_t)width + GPU_IMG_GROUP_WIDTH - 1) / GPU_IMG_GROUP_WIDTH;
   if (gx > max_groups_x) {
-    return gpu_img_fail(GPU_IMG_SHAPE,
-                        "an image may be at most %llu pixels wide on this device, got [%ld, %ld]",
-                        (unsigned long long)max_groups_x * GPU_IMG_GROUP_WIDTH, height, width);
+    return gpu_core_fail(GPU_CORE_SHAPE,
+                         "an image may be at most %llu pixels wide on this device, got [%ld, %ld]",
+                         (unsigned long long)max_groups_x * GPU_IMG_GROUP_WIDTH, height, width);
   }
   return 0;
 }
@@ -260,16 +244,16 @@ long gpu_img_gaussian_axis(double sigma, long order, double truncate, long radiu
                            long *radius_out) {
   double lw;
   if (!isfinite(sigma) || sigma < 0.0) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "sigma must be a finite number, 0 or more, got %g", sigma);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "sigma must be a finite number, 0 or more, got %g", sigma);
   }
   if (order < 0 || order > GPU_IMG_MAX_ORDER) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "order must be 0 to %ld, got %ld", GPU_IMG_MAX_ORDER, order);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "order must be 0 to %ld, got %ld", GPU_IMG_MAX_ORDER, order);
   }
   if (!isfinite(truncate)) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "truncate must be a finite number, got %g", truncate);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "truncate must be a finite number, got %g", truncate);
   }
   if (radius < -1 || radius > GPU_IMG_MAX_RADIUS) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "radius must be 0 to %ld, got %ld", GPU_IMG_MAX_RADIUS, radius);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "radius must be 0 to %ld, got %ld", GPU_IMG_MAX_RADIUS, radius);
   }
   /* SciPy leaves an axis alone when its sigma is this small. */
   if (sigma <= 1e-15) return 0;
@@ -281,13 +265,13 @@ long gpu_img_gaussian_axis(double sigma, long order, double truncate, long radiu
    * anything above -1 is 0, and a negative truncate can still give 0. */
   lw = truncate * sigma + 0.5;
   if (lw >= (double)(GPU_IMG_MAX_RADIUS + 1)) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT,
-                        "truncate * sigma gives a radius of %.0f, more than %ld; give radius: instead",
-                        floor(lw), GPU_IMG_MAX_RADIUS);
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+                         "truncate * sigma gives a radius of %.0f, more than %ld; give radius: instead",
+                         floor(lw), GPU_IMG_MAX_RADIUS);
   }
   if (lw <= -1.0) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT,
-                        "the radius must be 0 or more, and int(truncate * sigma + 0.5) is %.0f", ceil(lw));
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+                         "the radius must be 0 or more, and int(truncate * sigma + 0.5) is %.0f", ceil(lw));
   }
   *radius_out = (long)lw;
   return 1;
@@ -316,8 +300,8 @@ long gpu_img_gaussian_weights(double sigma, long order, long radius, double *out
 
   if (radius < 0 || radius > GPU_IMG_MAX_RADIUS || order < 0 || order > GPU_IMG_MAX_ORDER ||
       !(sigma > 0.0) || !isfinite(sigma)) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "no Gaussian of sigma %g, order %ld and radius %ld",
-                        sigma, order, radius);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "no Gaussian of sigma %g, order %ld and radius %ld",
+                         sigma, order, radius);
   }
   sigma2 = sigma * sigma;
   c = -0.5 / sigma2;
@@ -364,7 +348,7 @@ long gpu_img_gaussian_weights(double sigma, long order, long radius, double *out
 static long weight_bits(double w, long skip, uint32_t *out) {
   float f;
   if (isfinite(w) && fabs(w) > (double)FLT_MAX) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "the weight %g does not fit in float32", w);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "the weight %g does not fit in float32", w);
   }
   if (skip && !(fabs(w) > DBL_EPSILON)) {   /* NaN too */
     *out = 0;
@@ -504,7 +488,7 @@ long gpu_img_gaussian_pass(long height, long width, long axis, double sigma, lon
   uint32_t cbits;
 
   if (axis != 0 && axis != 1) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "axis %ld of a two-dimensional image", axis);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "axis %ld of a two-dimensional image", axis);
   }
   if (gpu_img_size_check(height, width, max_groups_x) < 0 || filter_mode_check(mode) < 0 ||
       cval_bits(cval, &cbits) < 0 || gpu_img_gaussian_weights(sigma, order, radius, scratch) < 0) {
@@ -512,9 +496,9 @@ long gpu_img_gaussian_pass(long height, long width, long axis, double sigma, lon
   }
   for (long i = 0; i < n; i++) {
     if (!isfinite(scratch[i]) || weight_bits(scratch[i], 0, &weights[i]) < 0) {
-      return gpu_img_fail(GPU_IMG_ARGUMENT,
-                          "sigma %g and order %ld give a weight of %g, which does not fit in float32",
-                          sigma, order, scratch[i]);
+      return gpu_core_fail(GPU_CORE_ARGUMENT,
+                           "sigma %g and order %ld give a weight of %g, which does not fit in float32",
+                           sigma, order, scratch[i]);
     }
   }
   /* correlate1d with origin 0: tap k of n reads index i + k - n / 2. */
@@ -549,15 +533,15 @@ long gpu_img_correlate_pass(long height, long width, long kh, long kw, long orig
     const long k = extent[a];
     long o = origin[a];
     if (k < 1 || k > GPU_IMG_MAX_KERNEL) {
-      return gpu_img_fail(GPU_IMG_SHAPE, "a kernel may have 1 to %ld rows and columns, got [%ld, %ld]",
-                          GPU_IMG_MAX_KERNEL, kh, kw);
+      return gpu_core_fail(GPU_CORE_SHAPE, "a kernel may have 1 to %ld rows and columns, got [%ld, %ld]",
+                           GPU_IMG_MAX_KERNEL, kh, kw);
     }
     /* SciPy checks the origin after convolve has changed it. Either way the
      * origins it accepts are those from -(k / 2) to (k - 1) / 2. */
     if (o < -(k / 2) || o > (k - 1) / 2) {
-      return gpu_img_fail(GPU_IMG_ARGUMENT,
-                          "origin %ld is out of range for an axis of %ld weights: it must be %ld to %ld",
-                          o, k, -(k / 2), (k - 1) / 2);
+      return gpu_core_fail(GPU_CORE_ARGUMENT,
+                           "origin %ld is out of range for an axis of %ld weights: it must be %ld to %ld",
+                           o, k, -(k / 2), (k - 1) / 2);
     }
     if (convolve) {
       o = -o;
@@ -566,8 +550,8 @@ long gpu_img_correlate_pass(long height, long width, long kh, long kw, long orig
     left[a] = k / 2 + o;   /* 0 .. k - 1 */
   }
   if ((int64_t)kh * (int64_t)kw > (int64_t)GPU_IMG_MAX_TAPS) {
-    return gpu_img_fail(GPU_IMG_SHAPE, "a kernel may have at most %ld weights, got [%ld, %ld]",
-                        GPU_IMG_MAX_TAPS, kh, kw);
+    return gpu_core_fail(GPU_CORE_SHAPE, "a kernel may have at most %ld weights, got [%ld, %ld]",
+                         GPU_IMG_MAX_TAPS, kh, kw);
   }
   flags = GPU_IMG_FILTER_SKIP | (convolve ? GPU_IMG_FILTER_FLIP : 0u);
   /* The weights the shader leaves out, as filter_common.glsl's used() finds
@@ -589,13 +573,13 @@ long gpu_img_correlate_pass(long height, long width, long kh, long kw, long orig
 long gpu_img_zoom_extent(long n, double zoom, long *out) {
   double r;
   if (!isfinite(zoom) || zoom < 0.0) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "zoom must be a finite number, 0 or more, got %g", zoom);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom must be a finite number, 0 or more, got %g", zoom);
   }
   r = round_half_even((double)n * zoom);
   if (r > (double)INT32_MAX) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT,
-                        "zoom %g makes an axis of %ld pixels %.0f pixels long, more than %ld",
-                        zoom, n, r, (long)INT32_MAX);
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+                         "zoom %g makes an axis of %ld pixels %.0f pixels long, more than %ld",
+                         zoom, n, r, (long)INT32_MAX);
   }
   *out = (long)r;
   return 0;
@@ -703,13 +687,13 @@ long gpu_img_zoom_axis(long in_len, long out_len, long order, long mode, long gr
   int64_t num, div;
   double zoom;
 
-  if (order != 0 && order != 1) return gpu_img_fail(GPU_IMG_ARGUMENT, "zoom of order %ld", order);
+  if (order != 0 && order != 1) return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom of order %ld", order);
   if (mode < GPU_IMG_MODE_NEAREST || mode > GPU_IMG_MODE_GRID_CONSTANT) {
-    return gpu_img_fail(GPU_IMG_ARGUMENT, "zoom with mode %ld", mode);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom with mode %ld", mode);
   }
   if (out_len <= 0) return 0;
   if (in_len <= 0 || in_len > INT32_MAX || out_len > INT32_MAX) {
-    return gpu_img_fail(GPU_IMG_SHAPE, "no zoom of an axis of %ld pixels to %ld", in_len, out_len);
+    return gpu_core_fail(GPU_CORE_SHAPE, "no zoom of an axis of %ld pixels to %ld", in_len, out_len);
   }
   /* zoom = numpy.divide(nominator, div, where=div != 0), and 1 elsewhere */
   num = grid_mode ? in_len : in_len - 1;
@@ -775,7 +759,7 @@ long gpu_img_zoom_pass(long in_h, long in_w, long out_h, long out_w, long order,
   uint32_t cbits;
   if (cval_bits(cval, &cbits) < 0) return -1;
   if (in_h <= 0 || in_w <= 0 || (uint64_t)in_h * (uint64_t)in_w > (uint64_t)INT32_MAX) {
-    return gpu_img_fail(GPU_IMG_SHAPE, "no zoom of [%ld, %ld] to [%ld, %ld]", in_h, in_w, out_h, out_w);
+    return gpu_core_fail(GPU_CORE_SHAPE, "no zoom of [%ld, %ld] to [%ld, %ld]", in_h, in_w, out_h, out_w);
   }
   if (gpu_img_size_check(out_h, out_w, max_groups_x) < 0 ||
       gpu_img_zoom_axis(in_h, out_h, order, mode, grid_mode, words) < 0 ||

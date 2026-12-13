@@ -3,7 +3,7 @@
 // colormap: float32 values -> RGB bytes, through a 256-entry table.
 //
 // The shader does no arithmetic on the values. The host works out, for each
-// table entry, the smallest float that gets it (src/colormap.c), and the
+// table entry, the smallest float that gets it (src/core/colormap.c), and the
 // shader finds a value's entry by comparing. The comparisons are on the bits
 // of the floats, as integers, so every device gives the same entry, and no
 // value, finite or not, can lead outside the table.
