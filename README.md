@@ -152,6 +152,35 @@ Three places where SciPy 1.13 does not do what it means to, and this gem does no
 - The Gaussian's weights for a derivative compute the powers of x in int64, which wrap around once the radius to the power `order` passes 2⁶³: sigma 30 with `order: 10`, for one, gives weights that are silently wrong. This gem computes the powers in float64.
 - `correlate1d`, which `gaussian_filter` runs for each axis, takes a kernel of odd length as symmetric when the weights on either side of the middle differ by at most 2⁻⁵², an absolute threshold, and tests for anti-symmetry only after that (`NI_Correlate1D`). An anti-symmetric kernel whose weights are all at most 2⁻⁵³ is then summed as a symmetric one: `gaussian_filter([[1, 2, 4, 8, 16, 32, 64]], [0, 1e8], order: [0, 1], mode: :nearest, radius: [0, 3])` gives -5.7e-16, -1.06e-15, ... in SciPy, with the wrong sign, where this gem and a direct sum give 4.0e-16, 8.9e-16, ....
 
+## The Spinel form
+
+[Spinel](https://github.com/matz/spinel) compiles a Ruby program ahead of time into one executable. This repository is a spin package as well as an mrbgem: `spin.toml` makes it the package `gpu_image`, and `require "gpu_image"` loads [`gpu_image.rb`](gpu_image.rb), the binding for Spinel. It declares the core's functions with `ffi_func`, in `GPU::ImageNative`, and defines `GPU::Image` over them in Ruby, with the methods, the checks and the messages of the binding for mruby. Then it loads `mrblib/image.rb` and `mrblib/ndimage.rb`, the Ruby that both forms share. spin compiles the core, `src/core/`, and never the binding for mruby. The design is mruby-gpu-runtime's [docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md), and the arrays are mruby-gpu-narray's binding for Spinel.
+
+```toml
+# spin.toml of an application: mruby-gpu-runtime and mruby-gpu-narray come with it
+[dependencies]
+gpu_image = { git = "https://github.com/yujiteshima/mruby-gpu-image" }
+```
+
+```ruby
+require "gpu_image"                        # the one line that mruby does not need
+out.colormap.write_png("lowpass.png")
+```
+
+What each form has:
+
+| | mruby | Spinel |
+|---|---|---|
+| The functions and methods of [What works today](#what-works-today) | Yes | Yes: the same results, errors and messages, but for the one message below |
+| `write_png`'s error for a file it cannot write | `Errno::ENOENT` and the like with mruby-errno (the default gembox), `RuntimeError` without | `Errno::ENOENT` and the like |
+| `GPU::Image::NOT_GIVEN` | No | The default of the keywords, which tells a keyword that was not given from one given as `nil`, as `mrb_get_args` does in C |
+
+The `ArgumentError` for `vmin` above `vmax` prints the two limits with the form's `Float#to_s`. mruby prints 15 significant digits and Spinel the shortest that reads back, so a limit that comes from the data, a float32 value, may print with other digits. Each binding makes that check itself because of it, and the limits that it checks are the same.
+
+The two bindings give the same answers because the core decides everything but the Ruby objects: the operations, their checks and their messages are the core's. What each binding does itself, reading Ruby's arguments, choosing the class of a result, and the messages about Ruby values, is written the same way in both. The results are arrays of mruby-gpu-narray, made with `GPU::NArray.wrap`. Spinel runs no final functions of gems, so the core gives its pipelines and its kept buffers back in `at_exit`, before mruby-gpu-narray's and the runtime's bindings shut the device down.
+
+[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`), and once more with the runtime's stress switch, `GPU_CORE_GC_STRESS=1`. Five of the six use only what both forms have, and run under mruby too, with and without the switch, where they must print the same bytes. They cover Example 1's calls: the colormap with the limits from the data, and `write_png` of a frame and of its colors, at Example 1's sizes. The PNG files that they write are compared with `cmp`.
+
 ## Design
 
 ### The colormap is one dispatch
@@ -364,6 +393,8 @@ Name the branch: mruby clones `master` when none is given, and the repository ha
 ```
 
 The script ends with `ALL TESTS PASSED`. CI runs it once more with `GPU_CORE_GC_STRESS=1`, which makes the runtime's core run a full GC before every buffer it creates, so that a buffer that the binding or the core leaves unreachable while it uses it is freed at once.
+
+The binding for Spinel has its own programs, in [test/spinel](test/spinel/README.md), which `spin test` runs; mruby runs five of them too, and must print the same bytes.
 
 The tests compare the encoder's output with the files in [test/reference](test/reference), byte for byte. Those files are checked with decoders the gem did not write:
 
