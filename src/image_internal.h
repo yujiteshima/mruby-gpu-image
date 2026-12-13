@@ -38,6 +38,21 @@ mrb_value image_colormaps(mrb_state *mrb, mrb_value self);
 /* Give the pipeline and the tables back to the runtime. */
 void image_colormap_final(mrb_state *mrb);
 
+/* ---- ndimage.c (and its core, core/ndimage.c) ---- */
+
+/* GPU::Image.gaussian_filter(image, sigma, order: 0, mode: :reflect,
+ *                            cval: 0.0, truncate: 4.0, radius: nil) */
+mrb_value image_gaussian_filter(mrb_state *mrb, mrb_value self);
+/* GPU::Image.zoom(image, zoom, order: 3, mode: :constant, cval: 0.0,
+ *                 grid_mode: false) */
+mrb_value image_zoom(mrb_state *mrb, mrb_value self);
+/* GPU::Image.correlate(image, weights, mode: :reflect, cval: 0.0, origin: 0) */
+mrb_value image_correlate(mrb_state *mrb, mrb_value self);
+/* GPU::Image.convolve(image, weights, mode: :reflect, cval: 0.0, origin: 0) */
+mrb_value image_convolve(mrb_state *mrb, mrb_value self);
+/* Give the pipelines and the kept buffers back to the runtime. */
+void image_ndimage_final(mrb_state *mrb);
+
 /* ---- png.c ---- */
 
 /* GPU::Image.encode_png(img) */

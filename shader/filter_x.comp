@@ -1,0 +1,127 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+
+// filter_x: each output pixel is the sum of a kernel of one row times the
+// input pixels under it, and each invocation makes COLS pixels of a row,
+// side by side.
+//
+// It serves gaussian_filter's pass along the rows, and correlate and
+// convolve with a kernel of one row; filter_y.comp does the rest. The COLS
+// pixels of an invocation read K + COLS - 1 input pixels between them,
+// where one pixel at a time would read K * COLS: the window slides along
+// the row. Neighbouring invocations read floats COLS apart, which share a
+// cache line, and the next tap reads the same lines again.
+//
+// The sum is in float32, as in filter_y.comp.
+
+layout(local_size_x = 64) in;
+
+// The specialization constants: src/core/gpu_image_core.h, "Passes". The
+// values here are only defaults.
+layout(constant_id = 0) const uint MODE = 2u;
+layout(constant_id = 1) const uint FLAGS = 0u;
+layout(constant_id = 2) const int K = 1;      // the kernel's columns
+layout(constant_id = 3) const int LEFT = 0;   // tap k of output x reads input x + k - LEFT
+layout(constant_id = 4) const int COLS = 1;   // 1 to 8; 1 with LOOP
+layout(constant_id = 5) const uint MASK_LO = 0u;   // with MASK: bit i of the two is set when
+layout(constant_id = 6) const uint MASK_HI = 0u;   // weight i is in the sum, for i < 64
+
+layout(set = 0, binding = 0) readonly  buffer Src     { float src[]; };    // [height, width]
+layout(set = 0, binding = 1) writeonly buffer Dst     { float dst[]; };    // [height, width]
+layout(set = 0, binding = 2) readonly  buffer Weights { uint weights[]; }; // [K], float32 bits
+
+layout(push_constant) uniform PushConstants {
+    int width;
+    int height;
+    uint cval;   // float32 bits
+    uint unused;
+} pc;
+
+const int TAPS = K;
+const bool SKIPPED = (FLAGS & 1u) != 0u;
+const bool FLIPPED = (FLAGS & 2u) != 0u;
+const bool MASKED = (FLAGS & 64u) != 0u;
+
+#include "filter_common.glsl"
+
+const bool GENERAL_COLUMNS = (FLAGS & GENERAL_X) != 0u;
+const bool LOOPED = (FLAGS & LOOP) != 0u;
+
+// The sums of the COLS pixels: eight variables and no array, as in
+// filter_y.comp.
+float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+
+// Input pixel sx of the row that starts at `row`, or what the mode reads.
+float pixel(int row, int sx) {
+    float v = src[row + fold(sx, pc.width, MODE, GENERAL_COLUMNS)];
+    if (MODE == CONSTANT) {
+        v = outside(sx, pc.width) ? uintBitsToFloat(pc.cval) : v;
+    }
+    return v;
+}
+
+// v is pixel j of the window: it is under tap j - c of pixel c, whose sum
+// is acc.
+void add_to(inout float acc, int c, int j, float v) {
+    int k = j - c;
+    if (c < COLS && k >= 0 && k < K && kept(k)) {
+        acc += tap(k, v);
+    }
+}
+
+// LOOP: tap k of the kernel for the one pixel of the invocation.
+void take(int k, int row, int x0) {
+    acc0 += tap(k, pixel(row, x0 + k - LEFT));
+}
+
+void add(int j, float v) {
+    add_to(acc0, 0, j, v);
+    add_to(acc1, 1, j, v);
+    add_to(acc2, 2, j, v);
+    add_to(acc3, 3, j, v);
+    add_to(acc4, 4, j, v);
+    add_to(acc5, 5, j, v);
+    add_to(acc6, 6, j, v);
+    add_to(acc7, 7, j, v);
+}
+
+void store(int c, int x0, int row, float sum) {
+    int x = x0 + c;
+    if (c < COLS && x < pc.width) {
+        dst[row + x] = finish(sum);
+    }
+}
+
+void main() {
+    int x0 = int(gl_GlobalInvocationID.x) * COLS;
+    int row = int(gl_WorkGroupID.y) * pc.width;   // one row of the image for each row of groups
+
+    // The invocations past the last column read pixels fold() keeps inside
+    // the row, and store nothing.
+    if (LOOPED) {
+        // CHUNK taps at a time, then the rest.
+        [[dont_unroll]] for (int c = 0; c < K / CHUNK; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK; i++) {
+                take(c * CHUNK + i, row, x0);
+            }
+        }
+        [[unroll]] for (int i = 0; i < K % CHUNK; i++) {
+            take(K / CHUNK * CHUNK + i, row, x0);
+        }
+    } else {
+        [[unroll]] for (int j = 0; j < K + COLS - 1; j++) {
+            add(j, pixel(row, x0 + j - LEFT));
+        }
+    }
+
+    store(0, x0, row, acc0);
+    store(1, x0, row, acc1);
+    store(2, x0, row, acc2);
+    store(3, x0, row, acc3);
+    store(4, x0, row, acc4);
+    store(5, x0, row, acc5);
+    store(6, x0, row, acc6);
+    store(7, x0, row, acc7);
+}

@@ -1,8 +1,11 @@
-# mruby-gpu-image -- tests of GPU::Image.colormap and the PNG output.
+# mruby-gpu-image -- tests of GPU::Image: colormap, the PNG output, and
+# gaussian_filter, zoom, correlate and convolve against SciPy's results.
 #
 # Run from the repository root, in an mruby built with this gem:
 #
 #   mruby test/image_test.rb
+#   mruby test/image_test.rb --ndimage FILE   # SciPy's results from FILE instead of
+#                                             # test/fixtures/ndimage.txt
 #
 # To write test/reference/*.png again after a change to the encoder (then
 # check them with tools/check_png.py before committing):
@@ -38,10 +41,12 @@ def assert_equal(label, expected, actual)
   end
 end
 
+# Any exception, so that one of the wrong kind that is not a StandardError,
+# such as NoMemoryError, fails the test instead of ending the script.
 def assert_raise(label, klass)
   begin
     yield
-  rescue => e
+  rescue Exception => e
     if e.is_a?(klass)
       return ok(label)
     else
@@ -665,6 +670,251 @@ else
   assert_true("only uint8 arrays have write_png and encode_png",
               !out.respond_to?(:write_png) && !out.respond_to?(:encode_png) &&
               !GPU::UInt16.zeros(2, 2).respond_to?(:write_png))
+
+  # ---- gaussian_filter, zoom, correlate and convolve against SciPy ----
+  #
+  # test/fixtures/ndimage.txt holds SciPy's results; tools/ndimage_fixtures.py
+  # made it and says what its lines mean. `--ndimage FILE` reads another file
+  # that the tool made, such as its random cases:
+  #
+  #   python3 tools/ndimage_fixtures.py --random 400 /tmp/ndimage.txt
+  #   mruby test/image_test.rb --ndimage /tmp/ndimage.txt
+  def ndimage_value(i, seed)
+    ((i * 7919 + seed * 104729) % 4093 - 2046) / 128.0
+  end
+
+  def ndimage_float(s)
+    return 0.0 / 0.0 if s == "nan"
+    return 1.0 / 0.0 if s == "inf"
+    return -1.0 / 0.0 if s == "-inf"
+    s.to_f
+  end
+
+  # One value for both axes when they are the same, as most callers write it.
+  def ndimage_pair(a, b)
+    a == b ? a : [a, b]
+  end
+
+  def ndimage_call(image, w)
+    if w[0] == "gaussian_filter"
+      radius = w[9, 2].map { |s| s == "-" ? nil : s.to_i }
+      GPU::Image.gaussian_filter(image, ndimage_pair(w[1].to_f, w[2].to_f),
+                                 order: ndimage_pair(w[3].to_i, w[4].to_i),
+                                 mode: ndimage_pair(w[5].to_sym, w[6].to_sym),
+                                 cval: w[7].to_f, truncate: w[8].to_f,
+                                 radius: ndimage_pair(radius[0], radius[1]))
+    elsif w[0] == "zoom"
+      GPU::Image.zoom(image, ndimage_pair(w[1].to_f, w[2].to_f), order: w[3].to_i,
+                      mode: w[4].to_sym, cval: w[5].to_f, grid_mode: w[6] == "1")
+    else
+      kh = w[1].to_i
+      kw = w[2].to_i
+      values = w[8, kh * kw].map { |s| ndimage_float(s) }
+      weights = w[7] == "gpu" ? sfloat([kh, kw], values) : Array.new(kh) { |y| values[y * kw, kw] }
+      origin = ndimage_pair(w[3].to_i, w[4].to_i)
+      if w[0] == "convolve"
+        GPU::Image.convolve(image, weights, mode: w[5].to_sym, cval: w[6].to_f, origin: origin)
+      else
+        GPU::Image.correlate(image, weights, mode: w[5].to_sym, cval: w[6].to_f, origin: origin)
+      end
+    end
+  end
+
+  # NaN where SciPy has NaN, the same infinity, and a finite value within
+  # the tolerance. With `zero_sign` (zoom with order 0, whose values are
+  # SciPy's bit for bit) the sign of a zero is SciPy's too; elsewhere
+  # README.md ("Tolerance") does not promise it, even when the tolerance is
+  # 0. The file's decimals carry 9 digits: 1e-8 of the value is the text's
+  # rounding, not a difference.
+  def ndimage_check(label, got, shape, tol, want, zero_sign)
+    return ng(label, "shape #{got.shape.inspect}, SciPy's is #{shape.inspect}") if got.shape != shape
+    values = got.to_a.flatten
+    worst = 0.0
+    bad = nil
+    values.each_with_index do |g, i|
+      e = want[i]
+      if e.nan?
+        bad = i unless g.nan?
+      elsif e.infinite?
+        bad = i unless g == e
+      elsif g.nan? || g.infinite?
+        bad = i
+      else
+        d = (g - e).abs
+        worst = d if d > worst
+        bad = i if d > tol + 1e-8 * e.abs
+        bad = i if zero_sign && e == 0.0 && 1.0 / g != 1.0 / e
+      end
+      break if bad
+    end
+    if bad
+      ng(label, "element #{bad} is #{values[bad]}, SciPy's is #{want[bad]} (tolerance #{tol})")
+    else
+      ok("#{label}: largest difference #{worst}, tolerance #{tol}")
+    end
+  end
+
+  ndimage_file = "#{HERE}/fixtures/ndimage.txt"
+  ARGV.each_with_index { |arg, i| ndimage_file = ARGV[i + 1] if arg == "--ndimage" }
+  ndimage_lines = read_file(ndimage_file).split("\n")
+  assert_equal("#{ndimage_file} is a file of tools/ndimage_fixtures.py", "ndimage-fixtures 1", ndimage_lines[0])
+  ndimage_cases = 0
+  ndimage_lines.each_with_index do |line, n|
+    next unless line.start_with?("input ")
+    input = line.split(" ")
+    call = ndimage_lines[n + 1].split(" ")
+    expect = ndimage_lines[n + 2].split(" ")
+    h = input[1].to_i
+    w = input[2].to_i
+    values = Array.new(h * w) { |i| ndimage_value(i, input[3].to_i) }
+    if input[4] != "-"
+      input[4].split(",").each do |item|
+        at, kind = item.split(":")
+        values[at.to_i] = ndimage_float(kind)
+      end
+    end
+    text = call.join(" ")
+    text = text[0, 72] + "..." if text.size > 75
+    label = "#{text} on [#{h}, #{w}]"
+    begin
+      got = ndimage_call(sfloat([h, w], values), call)
+      ndimage_check(label, got, [expect[1].to_i, expect[2].to_i], expect[3].to_f,
+                    expect[4..-1].map { |s| ndimage_float(s) }, call[0] == "zoom" && call[3] == "0")
+    rescue => e
+      ng(label, "#{e.class}: #{e.message}")
+    end
+    ndimage_cases += 1
+  end
+  assert_true("#{ndimage_cases} cases of SciPy's", ndimage_cases > 0)
+
+  # ---- gaussian_filter, zoom, correlate and convolve: the batch ----
+  # Nothing is read back, and a second call with the same arguments uploads
+  # nothing: its weights or its table are kept on the GPU.
+  field = GPU::SFloat.new(48, 70).seq
+  k33 = [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]]
+  GPU::Image.gaussian_filter(field, 2.0)
+  GPU::Image.zoom(field, 0.5, order: 1)
+  GPU::Image.correlate(field, k33)
+  GPU.sync
+  prof = GPU.profile { GPU::Image.gaussian_filter(field, 2.0) }
+  assert_equal("gaussian_filter: one dispatch for each axis", ["gaussian_axis0", "gaussian_axis1"],
+               prof.dispatches.map { |d| d[:label] })
+  assert_equal("gaussian_filter: no wait but the end of the profile", [:profile], prof.waits.map { |w| w[:reason] })
+  assert_equal("gaussian_filter again: nothing uploaded", 0, prof.transfers.size)
+  prof = GPU.profile { GPU::Image.gaussian_filter(field, [0, 2.0]) }
+  assert_equal("gaussian_filter with sigma 0 on axis 0: one dispatch", ["gaussian_axis1"], prof.dispatches.map { |d| d[:label] })
+  prof = GPU.profile { GPU::Image.gaussian_filter(field, 0) }
+  assert_equal("gaussian_filter with sigma 0: a copy", ["gaussian_copy"], prof.dispatches.map { |d| d[:label] })
+  prof = GPU.profile { GPU::Image.zoom(field, 0.5, order: 1) }
+  assert_equal("zoom: one dispatch, no wait but the profile's, nothing uploaded",
+               [["zoom"], [:profile], 0], [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  prof = GPU.profile { GPU::Image.correlate(field, k33) }
+  assert_equal("correlate: one dispatch, no wait but the profile's, nothing uploaded",
+               [["correlate"], [:profile], 0], [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  kernel = GPU::SFloat.cast(k33)
+  GPU.sync
+  prof = GPU.profile { GPU::Image.convolve(field, kernel) }
+  assert_equal("convolve with a GPU::SFloat kernel: it is read where it is",
+               [["convolve"], [:profile], 0], [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  GPU.sync
+  chained = GPU::Image.colormap(GPU::Image.zoom(GPU::Image.gaussian_filter(field * 2.0, 1.5), 0.5, order: 1))
+  assert_true("multiply, gaussian_filter, zoom and colormap wait in one batch", GPU.pending >= 5, "pending = #{GPU.pending}")
+  assert_equal("and make [24, 35, 3] colors", [24, 35, 3], chained.shape)
+
+  # Calls waiting in one batch share gaussian_filter's intermediate image and
+  # the kept buffers, and get what they get one at a time.
+  small = GPU::SFloat.new(5, 7).seq
+  large = GPU::SFloat.new(90, 80).seq
+  alone = [GPU::Image.gaussian_filter(small, 1.0).to_a, GPU::Image.gaussian_filter(large, 2.5).to_a,
+           GPU::Image.gaussian_filter(small, [3.0, 0.7], mode: :wrap).to_a]
+  GPU.sync
+  together = [GPU::Image.gaussian_filter(small, 1.0), GPU::Image.gaussian_filter(large, 2.5),
+              GPU::Image.gaussian_filter(small, [3.0, 0.7], mode: :wrap)]
+  assert_true("three gaussian_filter calls wait together", GPU.pending == 6, "pending = #{GPU.pending}")
+  assert_equal("and give what they give one at a time", alone, together.map { |t| t.to_a })
+  sigmas = [0.5, 0.6, 0.7, 0.8, 0.9, 1.1, 1.2, 1.3, 1.4, 1.6]
+  first = sigmas.map { |s| GPU::Image.gaussian_filter(small, s, radius: 2).to_a }
+  again = sigmas.map { |s| GPU::Image.gaussian_filter(small, s, radius: 2) }
+  assert_equal("ten kernels, more than are kept, in one batch", first, again.map { |t| t.to_a })
+
+  # ---- the methods on the arrays ----
+  assert_equal("SFloat#gaussian_filter is GPU::Image.gaussian_filter",
+               GPU::Image.gaussian_filter(field, [1.0, 2.0], order: [0, 1], mode: :mirror).to_a,
+               field.gaussian_filter([1.0, 2.0], order: [0, 1], mode: :mirror).to_a)
+  assert_equal("SFloat#zoom is GPU::Image.zoom",
+               GPU::Image.zoom(field, [0.5, 1.5], order: 0, mode: :nearest).to_a,
+               field.zoom([0.5, 1.5], order: 0, mode: :nearest).to_a)
+  assert_equal("SFloat#zoom(z, order: 1, grid_mode: true)",
+               GPU::Image.zoom(field, 2, order: 1, mode: "grid-constant", cval: 3, grid_mode: true).to_a,
+               field.zoom(2, order: 1, mode: "grid-constant", cval: 3, grid_mode: true).to_a)
+  assert_true("only float32 arrays have gaussian_filter and zoom",
+              !GPU::UInt8.zeros(2, 2).respond_to?(:gaussian_filter) && !GPU::Int32.zeros(2, 2).respond_to?(:zoom))
+  assert_equal("modes are Symbols or Strings, with - or _",
+               GPU::Image.correlate(small, k33, mode: :grid_wrap).to_a,
+               GPU::Image.correlate(small, k33, mode: "grid-wrap").to_a)
+
+  # ---- gaussian_filter, zoom, correlate and convolve: wrong arguments ----
+  u8 = GPU::UInt8.zeros(4, 4)
+  begin
+    GPU::Image.gaussian_filter(u8, 1.0)
+    ng("gaussian_filter(uint8) -> TypeError", "nothing was raised")
+  rescue TypeError => e
+    assert_true("gaussian_filter(uint8) -> TypeError that says how to cast", e.message.include?("GPU::SFloat.cast"), e.message)
+  end
+  assert_raise("zoom(uint8) -> TypeError", TypeError) { GPU::Image.zoom(u8, 2, order: 0) }
+  assert_raise("correlate(Array) -> TypeError", TypeError) { GPU::Image.correlate([[1.0]], k33) }
+  assert_raise("gaussian_filter(1-D) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.gaussian_filter(GPU::SFloat.new(5), 1) }
+  assert_raise("zoom(3-D) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.zoom(GPU::SFloat.new(2, 2, 2), 2, order: 0) }
+  assert_raise("gaussian_filter(complex) -> TypeError", TypeError) { GPU::Image.gaussian_filter(GPU::SFloat.new(4, 4).seq.fft2, 1) }
+  assert_raise("sigma < 0 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, -1) }
+  assert_raise("sigma NaN -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 0.0 / 0.0) }
+  assert_raise("sigma of three axes -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, [1, 1, 1]) }
+  assert_raise("sigma a String -> TypeError", TypeError) { GPU::Image.gaussian_filter(small, "1") }
+  assert_raise("order -1 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, order: -1) }
+  assert_raise("order 33 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, order: 33) }
+  assert_raise("order 1.0 -> TypeError", TypeError) { GPU::Image.gaussian_filter(small, 1, order: 1.0) }
+  assert_raise("truncate infinite -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, truncate: 1.0 / 0.0) }
+  assert_raise("radius -1 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, radius: -1) }
+  assert_raise("radius 40000 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, radius: 40000) }
+  assert_raise("truncate * sigma too large -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1e5) }
+  assert_raise("a negative radius from truncate -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 2, truncate: -1) }
+  assert_raise("weights beyond float32 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1e-10, order: 4) }
+  assert_raise("an unknown mode -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, mode: :clamp) }
+  assert_raise("a mode that is a number -> TypeError", TypeError) { GPU::Image.correlate(small, k33, mode: 2) }
+  assert_raise("cval beyond float32 -> ArgumentError", ArgumentError) { GPU::Image.correlate(small, k33, mode: :constant, cval: 1e39) }
+  assert_raise("an unknown keyword -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, axes: [0]) }
+  assert_raise("zoom's default order (3) -> ArgumentError until it is there", ArgumentError) { GPU::Image.zoom(small, 2) }
+  assert_raise("zoom order 2 -> ArgumentError", ArgumentError) { GPU::Image.zoom(small, 2, order: 2) }
+  assert_raise("zoom order 6 -> ArgumentError", ArgumentError) { GPU::Image.zoom(small, 2, order: 6) }
+  assert_raise("zoom < 0 -> ArgumentError", ArgumentError) { GPU::Image.zoom(small, -1, order: 0) }
+  assert_raise("zoom infinite -> ArgumentError", ArgumentError) { GPU::Image.zoom(small, 1.0 / 0.0, order: 1) }
+  assert_raise("zoom: a sequence of modes -> TypeError", TypeError) { GPU::Image.zoom(small, 2, order: 1, mode: [:wrap, :wrap]) }
+  assert_raise("weights of one dimension -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.correlate(small, [1.0, 2.0]) }
+  assert_raise("weights with rows of two lengths -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.correlate(small, [[1.0, 2.0], [3.0]]) }
+  assert_raise("no weights -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.correlate(small, []) }
+  assert_raise("weights [[]] -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.convolve(small, [[]]) }
+  assert_raise("a weight that is a String -> TypeError", TypeError) { GPU::Image.correlate(small, [["1"]]) }
+  assert_raise("weights that are a String -> TypeError", TypeError) { GPU::Image.correlate(small, "k") }
+  assert_raise("weights GPU::UInt8 -> TypeError", TypeError) { GPU::Image.correlate(small, GPU::UInt8.ones(3, 3)) }
+  assert_raise("weights GPU::SFloat of one dimension -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.correlate(small, GPU::SFloat.ones(3)) }
+  assert_raise("a weight beyond float32 -> ArgumentError", ArgumentError) { GPU::Image.correlate(small, [[1e39]]) }
+  assert_raise("origin 2 for 3 weights -> ArgumentError", ArgumentError) { GPU::Image.correlate(small, k33, origin: 2) }
+  assert_raise("origin [0, -2] for 3 weights -> ArgumentError", ArgumentError) { GPU::Image.convolve(small, k33, origin: [0, -2]) }
+  assert_raise("origin 1 for 2 weights -> ArgumentError", ArgumentError) { GPU::Image.convolve(small, [[1.0, 2.0]], origin: [0, 1]) }
+  assert_raise("origin 1.0 -> TypeError", TypeError) { GPU::Image.correlate(small, k33, origin: 1.0) }
+  tall = GPU::SFloat.new(65536, 1)
+  frame = GPU::SFloat.new(480, 640)
+  GPU.sync
+  assert_raise("an image of 65536 rows -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.gaussian_filter(tall, 1.0) }
+  assert_raise("zoom to 65536 rows -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.zoom(small, [13108, 1], order: 0) }
+  # zoom checks the output's size before it makes the output's table, which
+  # here would take 54 GB: Linux refuses that much, with NoMemoryError.
+  assert_raise("zoom [480, 640] by 3e6 -> GPU::ShapeError, before a table of 54 GB", GPU::ShapeError) do
+    GPU::Image.zoom(frame, 3e6, order: 0)
+  end
+  assert_equal("and nothing is left in the batch", 0, GPU.pending)
+  tall = nil
+  frame = nil
 
   # ---- summary ----
   puts

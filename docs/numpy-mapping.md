@@ -1,14 +1,16 @@
 # Python to mruby-gpu-image
 
-What a Python program does with matplotlib or Pillow, and the same thing here. `a` is a two-dimensional float32 array, and `rgb` and `gray` are uint8 arrays. In Python they are NumPy or CuPy arrays (a CuPy array must come to the host first, with `cupy.asnumpy`, before matplotlib or Pillow can take it); here they are `GPU::SFloat` and `GPU::UInt8`.
+What a Python program does with scipy.ndimage (or CuPy's cupyx.scipy.ndimage), matplotlib or Pillow, and the same thing here. `a` is a two-dimensional float32 array, and `rgb` and `gray` are uint8 arrays. In Python they are NumPy or CuPy arrays (a CuPy array must come to the host first, with `cupy.asnumpy`, before matplotlib or Pillow can take it); here they are `GPU::SFloat` and `GPU::UInt8`.
 
 ```python
 import matplotlib
 from matplotlib.colors import Normalize
 from PIL import Image
+import scipy.ndimage as ndi
+import cupyx.scipy.ndimage as cndi
 ```
 
-Every function below is also a method of the array: `a.colormap(:viridis, vmin: 0, vmax: 1)` is `GPU::Image.colormap(a, :viridis, vmin: 0, vmax: 1)`, `rgb.write_png("out.png")` is `GPU::Image.write_png("out.png", rgb)`, and `rgb.encode_png` is `GPU::Image.encode_png(rgb)`. So `a.colormap.write_png("out.png")` is matplotlib's `imsave('out.png', a)`.
+Every function below but `correlate` and `convolve` is also a method of the array: `a.colormap(:viridis, vmin: 0, vmax: 1)` is `GPU::Image.colormap(a, :viridis, vmin: 0, vmax: 1)`, `a.gaussian_filter(2.0)` is `GPU::Image.gaussian_filter(a, 2.0)`, `a.zoom(0.5, order: 1)` is `GPU::Image.zoom(a, 0.5, order: 1)`, `rgb.write_png("out.png")` is `GPU::Image.write_png("out.png", rgb)`, and `rgb.encode_png` is `GPU::Image.encode_png(rgb)`. So `a.colormap.write_png("out.png")` is matplotlib's `imsave('out.png', a)`.
 
 ## Colormaps
 
@@ -41,3 +43,26 @@ Every function below is also a method of the array: `a.colormap(:viridis, vmin: 
 | `Image.open('in.png')`, `matplotlib.pyplot.imread` | not available | The gem writes PNG files and does not read them. |
 
 The files differ from Pillow's in size, not in content: Pillow compresses with zlib's dynamic Huffman codes, this gem with the fixed ones (see the README, "Design"). Every PNG reader shows the same pixels.
+
+## Filters and zoom
+
+`cndi`'s functions take and return CuPy arrays and have the same arguments as `ndi`'s, so a row for `ndi` is one for `cndi` too. The results are SciPy's (1.13) within the README's tolerance ("Tolerance"), and `zoom` with `order=0` gives SciPy's values exactly. Everything is computed on the GPU, and nothing is read back.
+
+| Python | mruby-gpu-image | Notes |
+|---|---|---|
+| `ndi.gaussian_filter(a, 2.0)` | `GPU::Image.gaussian_filter(a, 2.0)` | Two dispatches, one for each axis. `mode='reflect'` and `truncate=4.0` by default, as in SciPy. |
+| `ndi.gaussian_filter(a, (2.0, 0.5), order=(0, 1), mode=('reflect', 'nearest'))` | `GPU::Image.gaussian_filter(a, [2.0, 0.5], order: [0, 1], mode: [:reflect, :nearest])` | A sequence, one value for each axis, is an Array of two. `order: 1` is the first derivative. |
+| `ndi.gaussian_filter(a, 2.0, mode='constant', cval=1.0, radius=5)` | `GPU::Image.gaussian_filter(a, 2.0, mode: :constant, cval: 1.0, radius: 5)` | |
+| `ndi.gaussian_filter(a, 2.0, axes=(1,))` | `GPU::Image.gaussian_filter(a, [0, 2.0])` | No `axes:`. A sigma of 0 leaves an axis alone, as in SciPy. |
+| `ndi.gaussian_filter(a, -1.0)` | raises `ArgumentError` | SciPy leaves an axis with a negative sigma as it is. |
+| `ndi.gaussian_filter(a, 2.0, output=out)` | not available | The result is always a new array. |
+| `ndi.zoom(a, 0.5, order=1)` | `GPU::Image.zoom(a, 0.5, order: 1)` | Linear. The output's shape is SciPy's, `round(n * zoom)` rounded half to even: 480 × 0.5 is 240. |
+| `ndi.zoom(a, 2, order=0)` | `GPU::Image.zoom(a, 2, order: 0)` | Nearest. |
+| `ndi.zoom(a, (2, 0.5), order=1, mode='grid-constant', cval=1.0, grid_mode=True)` | `GPU::Image.zoom(a, [2, 0.5], order: 1, mode: "grid-constant", cval: 1.0, grid_mode: true)` | All of SciPy's modes. SciPy warns for `grid_mode` with `constant` or `wrap`; this gem does not. |
+| `ndi.zoom(a, 2)`, the default `order=3` | raises `ArgumentError` | Orders 2 to 5, B-splines, are not there yet. The default stays SciPy's, so that code written for SciPy does not get other results here. |
+| `ndi.correlate(a, [[1, 2, 1], [2, 4, 2], [1, 2, 1]])` | `GPU::Image.correlate(a, [[1, 2, 1], [2, 4, 2], [1, 2, 1]])` | One dispatch. A weight of 0 (or of magnitude 2⁻⁵² or less, or NaN) is left out, as in SciPy. |
+| `ndi.convolve(a, k, mode='constant', cval=0.0, origin=(0, -1))` | `GPU::Image.convolve(a, k, mode: :constant, cval: 0.0, origin: [0, -1])` | The kernel is flipped and the origin moved as in SciPy. |
+| `cndi.convolve(a, k)` with `k` a CuPy array | `GPU::Image.convolve(a, k)` with `k` a `GPU::SFloat` | The kernel stays on the GPU, and the shader reads it there. |
+| `ndi.gaussian_filter(uint8_image, 2.0)` | `GPU::Image.gaussian_filter(GPU::SFloat.cast(uint8_image), 2.0)` | float32 only: other arrays raise `TypeError`. The result is float32; SciPy's would be uint8, with the fractions cut off. |
+| `numpy.correlate(x, v)`, `numpy.convolve(x, v)` | not available | One-dimensional, and not the same functions. |
+| `ndi.uniform_filter`, `ndi.median_filter`, `ndi.shift`, `ndi.rotate`, `ndi.affine_transform` | not available | |
