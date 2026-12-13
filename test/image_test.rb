@@ -41,10 +41,12 @@ def assert_equal(label, expected, actual)
   end
 end
 
+# Any exception, so that one of the wrong kind that is not a StandardError,
+# such as NoMemoryError, fails the test instead of ending the script.
 def assert_raise(label, klass)
   begin
     yield
-  rescue => e
+  rescue Exception => e
     if e.is_a?(klass)
       return ok(label)
     else
@@ -899,11 +901,18 @@ else
   assert_raise("origin 1 for 2 weights -> ArgumentError", ArgumentError) { GPU::Image.convolve(small, [[1.0, 2.0]], origin: [0, 1]) }
   assert_raise("origin 1.0 -> TypeError", TypeError) { GPU::Image.correlate(small, k33, origin: 1.0) }
   tall = GPU::SFloat.new(65536, 1)
+  frame = GPU::SFloat.new(480, 640)
   GPU.sync
   assert_raise("an image of 65536 rows -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.gaussian_filter(tall, 1.0) }
   assert_raise("zoom to 65536 rows -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.zoom(small, [13108, 1], order: 0) }
+  # zoom checks the output's size before it makes the output's table, which
+  # here would take 54 GB: Linux refuses that much, with NoMemoryError.
+  assert_raise("zoom [480, 640] by 3e6 -> GPU::ShapeError, before a table of 54 GB", GPU::ShapeError) do
+    GPU::Image.zoom(frame, 3e6, order: 0)
+  end
   assert_equal("and nothing is left in the batch", 0, GPU.pending)
   tall = nil
+  frame = nil
 
   # ---- summary ----
   puts

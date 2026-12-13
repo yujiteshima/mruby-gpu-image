@@ -595,6 +595,11 @@ mrb_value image_zoom(mrb_state *mrb, mrb_value self) {
   if (n > 0) {
     gpu_rt_device_info info;
     gpu_rt_context_info(mrb, ctx, &info);
+    /* The output's size before its table, which has 4 words for each output
+     * row and column: zooming [480, 640] by 3e6 would ask for 54 GB first,
+     * and Linux would refuse it with NoMemoryError instead of this
+     * GPU::ShapeError. */
+    if (gpu_img_size_check(out[0], out[1], info.max_workgroups) < 0) core_raise(mrb, fn);
     words = (uint32_t *)scratch(mrb, 4 * ((size_t)out[0] + (size_t)out[1]) * sizeof(uint32_t));
     count = gpu_img_zoom_pass(shape[0], shape[1], out[0], out[1], order, mode, grid_mode, cval,
                               info.max_workgroups, &pass, words);
