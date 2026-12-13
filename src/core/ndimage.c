@@ -17,6 +17,7 @@
 /* The shaders keep the sums of at most 8 pixels. */
 #if GPU_IMG_FILTER_Y_ROWS < 1 || GPU_IMG_FILTER_Y_ROWS > 8 || GPU_IMG_FILTER_2D_ROWS < 1 || \
     GPU_IMG_FILTER_2D_ROWS > 8 || GPU_IMG_FILTER_X_COLS < 1 || GPU_IMG_FILTER_X_COLS > 8 || \
+    GPU_IMG_FILTER_SKIP_ROWS < 1 || GPU_IMG_FILTER_SKIP_ROWS > 8 || \
     GPU_IMG_ZOOM_Y_ROWS < 1 || GPU_IMG_ZOOM_Y_ROWS > 8 || GPU_IMG_COPY_ROWS < 1 || GPU_IMG_COPY_ROWS > 8
 #error "an invocation makes 1 to 8 pixels"
 #endif
@@ -417,11 +418,15 @@ static uint32_t loop_flags(uint32_t flags, long taps, long mode) {
   if (flags & GPU_IMG_FILTER_COPY) return flags;
   if (taps > GPU_IMG_UNROLL_TAPS ||
       (flags & (GPU_IMG_FILTER_GENERAL_Y | GPU_IMG_FILTER_GENERAL_X)) != 0 ||
-      ((flags & GPU_IMG_FILTER_SKIP) && !(flags & GPU_IMG_FILTER_MASK)) ||
-      (mode == GPU_IMG_MODE_CONSTANT && GPU_IMG_CONSTANT_LOOP)) {
+      (mode == GPU_IMG_MODE_CONSTANT && taps >= GPU_IMG_LOOP_CHUNK && GPU_IMG_CONSTANT_LOOP)) {
     flags = (flags | GPU_IMG_FILTER_LOOP) & ~GPU_IMG_FILTER_MASK;
   }
   return flags;
+}
+
+/* Whether the shader tests each weight as it runs: SKIP without MASK. */
+static int tests_weights(uint32_t flags) {
+  return (flags & GPU_IMG_FILTER_SKIP) && !(flags & GPU_IMG_FILTER_MASK);
 }
 
 /* filter_y.comp: a kernel of kh x kw, or the copy. `mask` is two words of
@@ -435,8 +440,8 @@ static void filter_y_pass(gpu_img_pass *pass, long height, long width, long kh, 
   flags = loop_flags(flags, kh * kw, mode);
   if (flags & GPU_IMG_FILTER_COPY) rows = GPU_IMG_COPY_ROWS;
   else if (flags & GPU_IMG_FILTER_LOOP) rows = 1;
-  else if (kw == 1) rows = GPU_IMG_FILTER_Y_ROWS;
-  else if (kh * kw <= 9) rows = GPU_IMG_FILTER_2D_ROWS;
+  else if (kw == 1) rows = tests_weights(flags) ? GPU_IMG_FILTER_SKIP_ROWS : GPU_IMG_FILTER_Y_ROWS;
+  else if (kh * kw <= 9 && !tests_weights(flags)) rows = GPU_IMG_FILTER_2D_ROWS;
   else rows = 1;
 
   memset(pass, 0, sizeof(*pass));
@@ -464,7 +469,8 @@ static void filter_x_pass(gpu_img_pass *pass, long height, long width, long k, l
   long cols;
   if (needs_general(width, k, left, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
   flags = loop_flags(flags, k, mode);
-  cols = (flags & GPU_IMG_FILTER_LOOP) ? 1 : GPU_IMG_FILTER_X_COLS;
+  if (flags & GPU_IMG_FILTER_LOOP) cols = 1;
+  else cols = tests_weights(flags) ? GPU_IMG_FILTER_SKIP_ROWS : GPU_IMG_FILTER_X_COLS;
 
   memset(pass, 0, sizeof(*pass));
   pass->shader = GPU_IMG_SHADER_FILTER_X;

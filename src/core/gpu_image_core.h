@@ -178,26 +178,37 @@ enum {
 /* The most weights of a kernel whose taps the shader unrolls all. */
 #define GPU_IMG_UNROLL_TAPS 64L
 
+/* The taps that LOOP unrolls at a time: CHUNK in filter_common.glsl. */
+#define GPU_IMG_LOOP_CHUNK 8L
+
 /* A pass is LOOP, rather than unrolled, when its kernel has more than
  * GPU_IMG_UNROLL_TAPS weights, or when unrolled it would need more
  * registers than 4 threads of V3D have: a kernel larger than the image
- * (GENERAL), weights the shader must test (SKIP without MASK: a GPU::SFloat
- * kernel), and mode constant unless GPU_IMG_CONSTANT_LOOP is 0. V3D's
- * compiler rolls up the loops of a shader that does not fit, and then each
- * tap waits for its read (README.md, "Design"). */
+ * (GENERAL), and mode constant with GPU_IMG_LOOP_CHUNK taps or more, unless
+ * GPU_IMG_CONSTANT_LOOP is 0. V3D's compiler rolls up the loops of a shader
+ * that does not fit, and then each tap waits for its read (README.md,
+ * "Design"). A kernel whose weights the shader must test (SKIP without
+ * MASK: a GPU::SFloat kernel) stays unrolled, with fewer pixels an
+ * invocation: as a loop, the 8 taps of a chunk of a kernel of more than
+ * one column did not fit either. */
 #ifndef GPU_IMG_CONSTANT_LOOP
 #define GPU_IMG_CONSTANT_LOOP 1
 #endif
 
 /* How many pixels an invocation makes, 1 to 8: filter_y with a kernel of
  * one column, and with one of more columns and at most 9 weights (one
- * pixel with more); filter_x; zoom; the copy. LOOP makes one. A build may
- * set other values (-DGPU_IMG_FILTER_Y_ROWS=8) to measure them. */
+ * pixel with more); filter_x; a pass of one row or one column whose
+ * weights the shader tests (SKIP_ROWS; with more columns, one pixel);
+ * zoom; the copy. LOOP makes one. A build may set other values
+ * (-DGPU_IMG_FILTER_Y_ROWS=8) to measure them. */
 #ifndef GPU_IMG_FILTER_Y_ROWS
 #define GPU_IMG_FILTER_Y_ROWS 4L
 #endif
 #ifndef GPU_IMG_FILTER_2D_ROWS
-#define GPU_IMG_FILTER_2D_ROWS 1L
+#define GPU_IMG_FILTER_2D_ROWS 2L
+#endif
+#ifndef GPU_IMG_FILTER_SKIP_ROWS
+#define GPU_IMG_FILTER_SKIP_ROWS 2L
 #endif
 #ifndef GPU_IMG_FILTER_X_COLS
 #define GPU_IMG_FILTER_X_COLS 4L

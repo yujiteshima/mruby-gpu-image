@@ -19,9 +19,10 @@
 // And the unrolled code must fit in the registers of 4 threads. When it does
 // not, V3D's compiler rolls the loops up again rather than run 2 threads, and
 // then each tap waits for its read before the next. So the passes that
-// would need the most registers -- a kernel larger than the image, mode
-// constant, weights the shader must test -- are a loop of CHUNK unrolled
-// taps instead (LOOP), as is a kernel too large to unroll.
+// would need the most registers -- a kernel larger than the image, and mode
+// constant with CHUNK taps or more -- are a loop of CHUNK unrolled taps
+// instead (LOOP), as is a kernel too large to unroll. The host picks them
+// (src/core/gpu_image_core.h).
 
 // The modes: gpu_img_mode, and SciPy's NI_ExtendMode.
 const uint NEAREST = 0u;
