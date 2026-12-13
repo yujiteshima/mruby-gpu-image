@@ -180,11 +180,11 @@ The buffers of the reduction and one table for each colormap are kept between ca
 
 The output is a uint8 array, and not every device has 8-bit storage access (`storage_8bit` in `GPU.info[:features]`). The shader therefore writes the output as 32-bit words, which works everywhere: one invocation handles four pixels, which are exactly three words, so no two invocations write the same word.
 
-The tables of viridis, magma, inferno and plasma are matplotlib's ([`_cm_listed.py`](https://github.com/matplotlib/matplotlib/blob/v3.10.0/lib/matplotlib/_cm_listed.py), version 3.10.0). Their authors, Nathaniel J. Smith, Stefan van der Walt and Eric Firing, released them under [CC0](https://creativecommons.org/publicdomain/zero/1.0/). [tools/gen_colormaps.rb](tools/gen_colormaps.rb) writes [src/colormap_data.h](src/colormap_data.h) from that file. A byte is `floor(255 v)`, as in matplotlib. `gray` is not a table: entry `i` is `[i, i, i]`. matplotlib's own gray is one less for some entries, because it computes `i / 255 * 255` in floating point and cuts the result off.
+The tables of viridis, magma, inferno and plasma are matplotlib's ([`_cm_listed.py`](https://github.com/matplotlib/matplotlib/blob/v3.10.0/lib/matplotlib/_cm_listed.py), version 3.10.0). Their authors, Nathaniel J. Smith, Stefan van der Walt and Eric Firing, released them under [CC0](https://creativecommons.org/publicdomain/zero/1.0/). [tools/gen_colormaps.rb](tools/gen_colormaps.rb) writes [src/core/colormap_data.h](src/core/colormap_data.h) from that file. A byte is `floor(255 v)`, as in matplotlib. `gray` is not a table: entry `i` is `[i, i, i]`. matplotlib's own gray is one less for some entries, because it computes `i / 255 * 255` in floating point and cuts the result off.
 
 ### The PNG encoder is part of the gem
 
-PNG needs zlib's format, and the gem should not need a system library. A PNG whose data is only stored, not compressed, is valid, but a 256×256 RGB frame is then 197 kB every time. So [src/png.c](src/png.c) compresses, with the simplest method that helps:
+PNG needs zlib's format, and the gem should not need a system library. A PNG whose data is only stored, not compressed, is valid, but a 256×256 RGB frame is then 197 kB every time. So [src/core/png.c](src/core/png.c) compresses, with the simplest method that helps:
 
 - the image gets one PNG filter, None, Sub, Up or Paeth: the one with which a sample of its rows compresses best;
 - an LZ77 matcher finds repeats of four bytes or more in the 32 kB window, trying 16 earlier positions for each;
@@ -214,7 +214,7 @@ A sample can miss. On 482 pictures (the 41 named in the measurements and 441 mad
 | 32 | 5.1 ms, 58,553 bytes | 33.0 ms, 261,440 bytes |
 | 48 | 5.6 ms, 58,142 bytes | 41.7 ms, 257,195 bytes |
 
-The encoder before (five filters tried for every row, a hash of three bytes, 48 positions) took 15.0 ms and 69,808 bytes for the frame, and 70.0 ms and 291,168 bytes for the photograph. Inside Example 1's loop, where the GPU's work has run between two encodings, `encode_png` took 20.0 ms before and takes 5.6 ms, and a frame went from 30.8 ms to 18.5 ms. The settings are constants of `src/png.c`, not arguments: `tools/bench_png.c` says how to compile the encoder with others and time it on a picture.
+The encoder before (five filters tried for every row, a hash of three bytes, 48 positions) took 15.0 ms and 69,808 bytes for the frame, and 70.0 ms and 291,168 bytes for the photograph. Inside Example 1's loop, where the GPU's work has run between two encodings, `encode_png` took 20.0 ms before and takes 5.6 ms, and a frame went from 30.8 ms to 18.5 ms. The settings are constants of `src/core/png.c`, not arguments: `tools/bench_png.c` says how to compile the encoder with others and time it on a picture.
 
 The encoder's output depends only on the pixels and is the same on every platform, so the tests compare whole files with [test/reference](test/reference).
 
@@ -312,7 +312,14 @@ On the M6, `gaussian_filter` takes about 16 µs plus 0.9 µs per tap of its two 
 
 ### The C is a core and a binding
 
-The C that decides what the GPU computes is in [src/core/](src/core/): plain C with no mruby header, which takes and returns plain types and reports a failure as a value, with the reason in one record. [src/ndimage.c](src/ndimage.c) is the binding for mruby: it reads the Ruby arguments, raises the core's errors, keeps the buffers and records the dispatches through mruby-gpu-runtime's C API. That is the layout mruby-gpu-runtime's [docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md) describes, so that the core can serve another Ruby too. The core turns off the contraction of floating-point expressions, so that its float64 arithmetic is the same in every build. The dispatches move into the core when the runtime has a core API of its own (mruby-gpu-runtime#26).
+The C is in two layers, as mruby-gpu-runtime's [docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md) describes them, so that the same code can serve the binding for Spinel too.
+
+- **The core**, [src/core/](src/core/) and its header [gpu_image_core.h](src/core/gpu_image_core.h): plain C with no mruby header, on the runtime's core ([gpu_core.h](src/core/gpu_core.h), a copy of the runtime's). It has the colormap (the names, the limits, the tables and the dispatches), PNG (the bytes a file needs at most, the file encoded into the caller's memory, and the file written to a path), and `gaussian_filter`, `correlate`, `convolve` and `zoom` (SciPy's rules, the plan of each pass, the kept pipelines and buffers, and the dispatches). It takes plain types and buffers, and reports a failure as a value, with the reason in the runtime's last-error record. The messages are the ones the gem has always raised. The core turns off the contraction of floating-point expressions, so that its float64 arithmetic is the same in every build.
+- **The binding for mruby**, the C files in [src/](src/): it reads the Ruby arguments, calls the core's checks in the order it reads them, raises what the core reports with `gpu_mrb_raise_last()`, and wraps the buffers the core makes in `GPU::SFloat` and `GPU::UInt8`.
+
+What stays in the binding is what needs Ruby: a Symbol or a String for a name, Integers and Floats and their `TypeError`s, keywords, one value or an Array of two for the two axes, nested Arrays of weights, the class of a wrong argument in a message (and the hint to `GPU::SFloat.cast`), the class of the result, and the String of `encode_png`. Two checks of the colormap are made by the binding as well, because their messages print a Float as mruby prints one: a limit that no float32 holds, and `vmin` above `vmax`. So is the `ArgumentError` for a negative `radius:` of `gaussian_filter`, which prints the Integer as it was given, and the `RuntimeError` of `write_png` in a build without mruby-errno.
+
+[src/core/gpu_core.h](src/core/gpu_core.h) is a copy of the runtime's, because a Spinel package's C has no path to another package's headers. `.github/workflows/header-copies.yml` compares it with the runtime's main branch, and checks that `GPU_IMG_TAG_COMPLEX`, the bit of a complex array, is still mruby-gpu-narray's `GPU_NA_TAG_COMPLEX`. When mruby opens, the core checks that the runtime has the core API of the copy.
 
 ### What is fixed, and what is open
 
@@ -356,7 +363,7 @@ Name the branch: mruby clones `master` when none is given, and the repository ha
 /path/to/mruby/build/host/bin/mruby test/image_test.rb
 ```
 
-The script ends with `ALL TESTS PASSED`.
+The script ends with `ALL TESTS PASSED`. CI runs it once more with `GPU_CORE_GC_STRESS=1`, which makes the runtime's core run a full GC before every buffer it creates, so that a buffer that the binding or the core leaves unreachable while it uses it is freed at once.
 
 The tests compare the encoder's output with the files in [test/reference](test/reference), byte for byte. Those files are checked with decoders the gem did not write:
 
@@ -380,7 +387,7 @@ Run the random cases with mruby 4.0.0. mruby 3.4.0 reads some decimal numbers a 
 
 ### Changing a shader
 
-Edit the file in `shader/`, run `make -C shader` with glslang 16.6.0, and commit the source and its header in `src/shader/` together. CI makes the headers again and fails if they differ from the commit.
+Edit the file in `shader/`, run `make -C shader` with glslang 16.6.0, and commit the source and its header in `src/core/shader/` together. CI makes the headers again and fails if they differ from the commit.
 
 [shader/thresholds.glsl](shader/thresholds.glsl), which `limits_table.comp` includes, is written in the part of GLSL that is also C. After a change to it, compare its tables with the host's arithmetic:
 
@@ -400,4 +407,4 @@ Progress is tracked in the [GitHub Project](https://github.com/users/yujiteshima
 
 ## License
 
-MIT. The colormap tables are CC0; see [src/colormap_data.h](src/colormap_data.h).
+MIT. The colormap tables are CC0; see [src/core/colormap_data.h](src/core/colormap_data.h).
