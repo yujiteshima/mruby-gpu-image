@@ -205,6 +205,10 @@ else
   GPU::Image.write_png(out_path, references["gray1"])
   assert_true("write_png replaces an existing file", read_file(out_path) == read_file("#{REFERENCE}/gray1.png"))
   File.delete(out_path)
+  if File.exist?("/dev/null")
+    assert_equal("write_png writes to a file that is not regular, and cuts nothing",
+                 read_file("#{REFERENCE}/gray1.png").size, GPU::Image.write_png("/dev/null", references["gray1"]))
+  end
   assert_raise("write_png into a missing directory raises",
                Object.const_defined?(:SystemCallError) ? SystemCallError : RuntimeError) do
     GPU::Image.write_png("#{HERE}/no-such-directory/out.png", references["gray1"])

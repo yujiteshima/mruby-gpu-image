@@ -82,7 +82,7 @@ The file is an 8-bit grayscale PNG for the shape `[height, width]`, and an 8-bit
 
 Two limits to know:
 
-- **A failed write can leave a cut-off file.** `write_png` opens the path itself for writing, so if the write then fails (a full disk, say), what is left is a truncated file, and an earlier file of that name is gone. It does not write to a temporary file and rename it, because the path may be something that must not be replaced, such as `/dev/stdout` or a FIFO. A program that needs the old file to survive can write to another name and rename it.
+- **A failed write can leave a damaged file.** `write_png` writes the new bytes over the old file and then cuts the file to their length, so if the write fails (a full disk, say), what is left is the start of the new PNG and perhaps the end of the old one, and the earlier file is gone. A program that reads the file while `write_png` rewrites it can likewise see the new start and the old end. It does not write to a temporary file and rename it, because the path may be something that must not be replaced, such as `/dev/stdout` or a FIFO. A program that needs the old file to survive can write to another name and rename it.
 - **Where mruby limits the length of a String, large images cannot be encoded.** The encoder's memory is three Strings, so that the garbage collector frees them whatever happens. mruby caps a String at 1 MiB by default (`MRB_STR_LENGTH_MAX`) on every platform but Linux, macOS, FreeBSD and OpenBSD. There, `encode_png` and `write_png` raise `ArgumentError` ("string too long") for an image of more than about 780 kB of pixels, which is about 510×510 RGB or 880×880 gray. Build mruby with a larger `MRB_STR_LENGTH_MAX`, or 0 for no cap, to lift it.
 
 Errors: `TypeError` for anything but a `GPU::UInt8`, `GPU::ShapeError` for any other shape or an extent of 0. A file that cannot be written raises the `SystemCallError` for the reason (`Errno::ENOENT`, ...) in a build with mruby-errno, which the `default` gembox has, and a `RuntimeError` otherwise.
@@ -153,9 +153,11 @@ The encoder before (five filters tried for every row, a hash of three bytes, 48 
 
 The encoder's output depends only on the pixels and is the same on every platform, so the tests compare whole files with [test/reference](test/reference).
 
-### Files are written with C stdio
+### Files are written over, not truncated
 
-`write_png` uses `fopen` and `fwrite`. mruby-io would add a dependency for one call, and a build for a small device may leave it out. `encode_png` returns the bytes for a program that wants to send them somewhere else.
+`write_png` uses `open`, `write` and `ftruncate` (POSIX), and `fopen` and `fwrite` on Windows. mruby-io would add a dependency for one call, and a build for a small device may leave it out. `encode_png` returns the bytes for a program that wants to send them somewhere else.
+
+It opens the file without `O_TRUNC`, writes the PNG over the old bytes, and cuts a regular file to the new length if it was longer. On ext4, which mounts with `auto_da_alloc` by default, closing a file that was truncated to 0 starts writing it to the disk, and the next truncation of the same file waits until that write has ended. A program that wrote the same PNG in every frame on a Raspberry Pi 5 with an SD card waited 0.1 to 1.5 s in some frames, whenever the card was slow, and the card received every frame's file, 84 MB in 1200 frames; written over, no frame took more than 80 ms, and the card received about 1 MB ([mruby-gpu-examples#11](https://github.com/yujiteshima/mruby-gpu-examples/issues/11)). A rename over the old file waits in the same way, so writing to a temporary file would not help.
 
 ### What is fixed, and what is open
 
