@@ -124,6 +124,7 @@ Where this differs from SciPy:
 - A negative or non-finite sigma, an `order` outside 0 to 32 and a radius outside 0 to 32767 raise `ArgumentError`. SciPy skips an axis whose sigma is negative.
 - `cval` and the weights, the Gaussian's too, must fit in float32 (±3.4e38); NaN and infinity are fine. SciPy computes with float64 weights.
 - An image may have at most 65,535 rows, 16,777,215 columns (and at most `GPU.info[:max_workgroups]` × 64) and 2³¹ − 1 pixels, and a kernel at most 65,535 weights on a side and 16,777,216 in all. More raises `GPU::ShapeError` before anything is recorded.
+- An image, the result, `gaussian_filter`'s intermediate image and `zoom`'s table (16 bytes for each output row and column) must each also fit in one storage buffer of the device. Vulkan guarantees 128 MiB, 33,554,432 float32 pixels, and MoltenVK on an Apple M6 allows 2³² − 1 bytes. mruby-gpu-runtime does not report a device's limit yet, so nothing checks it, and past it the result is undefined.
 
 `gaussian_filter` records two dispatches, one for each axis (one when an axis is left alone, and a copy when both are), and `zoom`, `correlate` and `convolve` record one. None of them reads anything back: the result waits in the batch, as mruby-gpu-narray's results do. The weights of the last kernels and the tables of the last zooms stay on the GPU, so a call with the same arguments as a recent one, as for each frame of a video, uploads nothing.
 
@@ -143,6 +144,7 @@ Not within the bound:
 
 - A sum that passes ±3.4e38 on the way, which SciPy's float64 sum can come back from and the GPU's float32 one cannot.
 - The sign of a zero that `gaussian_filter` returns. SciPy's sum starts with the middle tap, and the GPU's with +0 or the first tap, as the compiler folds it.
+- Denormals, magnitudes below 2⁻¹²⁶, on a GPU that flushes them to zero: an input, a product or a sum that small becomes 0 there, where SciPy keeps it. MoltenVK on an Apple M6 keeps them; V3D and lavapipe have not been tried.
 
 Two places where SciPy 1.13 does not do what it means to, and this gem does not follow it (neither is in the fixtures, and the random cases leave the first out):
 
