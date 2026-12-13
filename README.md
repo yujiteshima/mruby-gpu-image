@@ -146,10 +146,11 @@ Not within the bound:
 - The sign of a zero that `gaussian_filter` returns. SciPy's sum starts with the middle tap, and the GPU's with +0 or the first tap, as the compiler folds it.
 - Denormals, magnitudes below 2⁻¹²⁶, on a GPU that flushes them to zero: an input, a product or a sum that small becomes 0 there, where SciPy keeps it. MoltenVK on an Apple M6 keeps them; V3D and lavapipe have not been tried.
 
-Two places where SciPy 1.13 does not do what it means to, and this gem does not follow it (neither is in the fixtures, and the random cases leave the first out):
+Three places where SciPy 1.13 does not do what it means to, and this gem does not follow it (none is in the fixtures; the random cases leave the first out and cannot reach the third):
 
-- `correlate` and `convolve` in `reflect` mode, on an axis of n pixels: a tap that falls at index −4n, −6n, −8n, ... reads outside the row, because `NI_InitFilterOffsets` maps it to −1 instead of 0. It takes a kernel that reaches that far, such as 1 × 17 on an image 2 pixels wide, whose first output pixel then gets the last pixel of the row before. The code is the same in SciPy's main branch today. `gaussian_filter` uses `correlate1d`, which is right.
+- `correlate` and `convolve` in `reflect` mode, on an axis of n pixels: a tap that falls at index −4n, −6n, −8n, ... reads outside the row, because `NI_InitFilterOffsets` maps it to −1 instead of 0. It takes a kernel that reaches that far, such as 1 × 17 on an image 2 pixels wide, whose first output pixel then gets the last pixel of the row before. The code is the same in SciPy's main branch today. `gaussian_filter` uses `correlate1d`, which does not have this mistake.
 - The Gaussian's weights for a derivative compute the powers of x in int64, which wrap around once the radius to the power `order` passes 2⁶³: sigma 30 with `order: 10`, for one, gives weights that are silently wrong. This gem computes the powers in float64.
+- `correlate1d`, which `gaussian_filter` runs for each axis, takes a kernel of odd length as symmetric when the weights on either side of the middle differ by at most 2⁻⁵², an absolute threshold, and tests for anti-symmetry only after that (`NI_Correlate1D`). An anti-symmetric kernel whose weights are all at most 2⁻⁵³ is then summed as a symmetric one: `gaussian_filter([[1, 2, 4, 8, 16, 32, 64]], [0, 1e8], order: [0, 1], mode: :nearest, radius: [0, 3])` gives -5.7e-16, -1.06e-15, ... in SciPy, with the wrong sign, where this gem and a direct sum give 4.0e-16, 8.9e-16, ....
 
 ## Design
 
