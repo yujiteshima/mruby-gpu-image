@@ -216,6 +216,10 @@ A sample can miss. On 482 pictures (the 41 named in the measurements and 441 mad
 
 The encoder before (five filters tried for every row, a hash of three bytes, 48 positions) took 15.0 ms and 69,808 bytes for the frame, and 70.0 ms and 291,168 bytes for the photograph. Inside Example 1's loop, where the GPU's work has run between two encodings, `encode_png` took 20.0 ms before and takes 5.6 ms, and a frame went from 30.8 ms to 18.5 ms. The settings are constants of `src/core/png.c`, not arguments: `tools/bench_png.c` says how to compile the encoder with others and time it on a picture.
 
+**The memory it works in.** Encoding a file takes three buffers of host memory: the pixels, copied out of the device buffer, the encoder's work area (its tables and the filtered rows), and, for `write_png`, the file. The core keeps them from one call to the next, grown to the largest image so far while the three take at most 32 MiB; a larger image gets buffers of its own, which are freed when the call returns. Example 1's loop, which writes a file in every frame, then allocates nothing for PNG after its first frame. Before the core, the binding made the three as new Strings in every call, and the GC freed them later. A first version of the core allocated and freed them in every call, which cost 0.14 ms a frame on a Raspberry Pi 5: glibc gave the freed memory back to the system after each frame (it trimmed the heap), and the next frame faulted the pages in again. With the buffers kept, a frame of Example 1 takes 16.11 ms where it took 16.22 ms before the core (the medians of 3588 frames each).
+
+The buffers are process-wide state, as the runtime core's context is: the core is not for use from several threads at once, and two `mrb_state`s in one process share them. If they cannot grow, the call raises NoMemoryError and the buffers stay as they were. `gpu_img_shutdown()`, which the gem's final function calls, frees them.
+
 The encoder's output depends only on the pixels and is the same on every platform, so the tests compare whole files with [test/reference](test/reference).
 
 ### Files are written over, not truncated
