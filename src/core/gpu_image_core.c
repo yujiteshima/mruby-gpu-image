@@ -32,6 +32,7 @@ long gpu_img_check_core(void) {
 void gpu_img_shutdown(void) {
   img_colormap_release();
   img_ndimage_release();
+  img_png_release();
 }
 
 /* ---- Checks ---- */

@@ -76,8 +76,9 @@ typedef struct {
 
 /* The start of the work area: the matcher's tables, and the tables of the
  * codes and of the CRC, which png_encode() fills on every call. They take
- * a few microseconds, and so the encoder keeps nothing between two calls
- * and shares nothing between two threads.
+ * a few microseconds, and so png_encode() keeps nothing between two calls
+ * and shares nothing between two threads. (The functions of
+ * gpu_image_core.h below keep the memory it works in: "The host buffers".)
  *
  * `head` has the last position of each hash plus one (0: none), and `prev`
  * the position before it with the same hash, for the positions of the
@@ -636,36 +637,122 @@ static long shape_of(const gpu_core_buffer *image, png_shape *s) {
   return 0;
 }
 
-/* Encode `image`, of shape `s`, into `out`, which has room for
- * png_encode_bound() bytes. The bytes written, or -1. */
-static int64_t encode(gpu_core_buffer *image, const png_shape *s, uint8_t *out) {
-  const size_t pixel_bytes = (size_t)s->height * s->row_bytes;
-  uint8_t *host = (uint8_t *)malloc(pixel_bytes);
-  uint8_t *work = (uint8_t *)malloc(png_work_size(s->height, s->row_bytes));
-  const uint8_t *pixels;
-  size_t len;
+/* ---- The host buffers ----
+ *
+ * Encoding a file takes three buffers of host memory: the pixels, copied out
+ * of the device buffer, the work area (png_work_size()), and, for
+ * gpu_img_png_write(), the file. They are kept from one call to the next,
+ * grown to the largest image so far, while the three take at most
+ * KEPT_LIMIT bytes; a larger image gets buffers of its own, which are freed
+ * when the call returns. A program that writes a file in every frame, as
+ * Example 1 does, then allocates nothing after the first frame. Buffers
+ * that each call allocated and freed cost 0.14 ms a frame on a Raspberry
+ * Pi 5: glibc gave the freed memory back to the system (it trimmed the
+ * heap), and the next frame faulted the pages in again. The binding for
+ * mruby kept them as Strings until the GC freed them, before the core.
+ *
+ * The kept buffers are process-wide state, as the runtime core's context
+ * is: the core is not for concurrent use from several threads, and two
+ * mrb_states in one process share them. gpu_img_shutdown() frees them
+ * (img_png_release()). */
+#define KEPT_LIMIT ((size_t)32 << 20)    /* 32 MiB for the three */
 
-  if (!host || !work) {
-    free(host);
-    free(work);
-    return gpu_core_fail(GPU_CORE_NO_MEMORY, "no host memory to encode a PNG file of %u x %u pixels",
-                         (unsigned)s->width, (unsigned)s->height);
+enum { BUF_PIXELS, BUF_WORK, BUF_FILE, BUF_COUNT };
+
+static uint8_t *kept[BUF_COUNT];
+static size_t kept_size[BUF_COUNT];
+
+/* The buffers of one call. */
+typedef struct {
+  uint8_t *p[BUF_COUNT];
+  int own;    /* 1: this call's own, freed by buffers_end() */
+} png_buffers;
+
+static long no_memory(const png_shape *s) {
+  return gpu_core_fail(GPU_CORE_NO_MEMORY, "no host memory to encode a PNG file of %u x %u pixels",
+                       (unsigned)s->width, (unsigned)s->height);
+}
+
+/* Buffers of size[k] bytes for each k with size[k] > 0 (a file that goes
+ * to the caller's memory needs no BUF_FILE): the kept ones, those that are
+ * too small grown first, when the three then take at most KEPT_LIMIT
+ * bytes, else new ones. A buffer grows by a new allocation, and the old one
+ * is freed only when every allocation has succeeded, so on failure the kept
+ * buffers are as they were. 0, or -1 (GPU_CORE_NO_MEMORY). */
+static long buffers_begin(png_buffers *b, const size_t size[BUF_COUNT], const png_shape *s) {
+  uint8_t *grown[BUF_COUNT] = {NULL, NULL, NULL};
+  size_t total = 0;
+  int keep = 1;
+  int k;
+
+  for (k = 0; k < BUF_COUNT; k++) {
+    size_t need = size[k] > kept_size[k] ? size[k] : kept_size[k];
+    /* Each term is at most KEPT_LIMIT here, so the sum cannot wrap. */
+    if (need > KEPT_LIMIT || total + need > KEPT_LIMIT) keep = 0;
+    else total += need;
+    b->p[k] = NULL;
   }
+  if (!keep) {
+    b->own = 1;
+    for (k = 0; k < BUF_COUNT; k++) {
+      if (size[k] == 0) continue;
+      b->p[k] = (uint8_t *)malloc(size[k]);
+      if (!b->p[k]) {
+        while (--k >= 0) free(b->p[k]);
+        return no_memory(s);
+      }
+    }
+    return 0;
+  }
+  for (k = 0; k < BUF_COUNT; k++) {
+    if (size[k] <= kept_size[k]) continue;
+    grown[k] = (uint8_t *)malloc(size[k]);
+    if (!grown[k]) {
+      while (--k >= 0) free(grown[k]);
+      return no_memory(s);
+    }
+  }
+  b->own = 0;
+  for (k = 0; k < BUF_COUNT; k++) {
+    if (grown[k]) {
+      free(kept[k]);
+      kept[k] = grown[k];
+      kept_size[k] = size[k];
+    }
+    if (size[k] > 0) b->p[k] = kept[k];
+  }
+  return 0;
+}
+
+static void buffers_end(png_buffers *b) {
+  int k;
+  if (!b->own) return;
+  for (k = 0; k < BUF_COUNT; k++) free(b->p[k]);
+}
+
+void img_png_release(void) {
+  int k;
+  for (k = 0; k < BUF_COUNT; k++) {
+    free(kept[k]);
+    kept[k] = NULL;
+    kept_size[k] = 0;
+  }
+}
+
+/* Encode `image`, of shape `s`, into `out`, which has room for
+ * png_encode_bound() bytes, with b->p[BUF_PIXELS] and b->p[BUF_WORK]. The
+ * bytes written, or -1. */
+static int64_t encode(gpu_core_buffer *image, const png_shape *s, const png_buffers *b, uint8_t *out) {
+  const size_t pixel_bytes = (size_t)s->height * s->row_bytes;
+  const uint8_t *pixels;
+
   /* Copy the pixels out and unmap at once. The encoder reads every pixel
    * several times, and reading mapped device memory can be slow. */
   pixels = (const uint8_t *)gpu_core_buffer_map(image);   /* waits for the GPU */
-  if (!pixels) {
-    free(host);
-    free(work);
-    return -1;
-  }
-  memcpy(host, pixels, pixel_bytes);
+  if (!pixels) return -1;
+  memcpy(b->p[BUF_PIXELS], pixels, pixel_bytes);
   gpu_core_buffer_unmap(image);
-
-  len = png_encode(host, s->width, s->height, s->channels, work, out);
-  free(host);
-  free(work);
-  return (int64_t)len;
+  return (int64_t)png_encode(b->p[BUF_PIXELS], s->width, s->height, s->channels, b->p[BUF_WORK], out);
 }
 
 int64_t gpu_img_png_bound(const gpu_core_buffer *image) {
@@ -685,7 +772,15 @@ int64_t gpu_img_png_encode(gpu_core_buffer *image, void *out, int64_t size) {
                          "(gpu_img_png_bound)",
                          out ? (long long)size : 0LL, (long long)bound);
   }
-  return encode(image, &s, (uint8_t *)out);
+  {
+    const size_t sizes[BUF_COUNT] = {(size_t)s.height * s.row_bytes, png_work_size(s.height, s.row_bytes), 0};
+    png_buffers b;
+    int64_t len;
+    if (buffers_begin(&b, sizes, &s) < 0) return -1;
+    len = encode(image, &s, &b, (uint8_t *)out);
+    buffers_end(&b);
+    return len;
+  }
 }
 
 /* write_png writes the file with POSIX calls, on all but Windows. */
@@ -746,23 +841,23 @@ fail_fd:
 
 int64_t gpu_img_png_write(gpu_core_buffer *image, const char *path) {
   png_shape s;
-  uint8_t *out;
+  png_buffers b;
   int64_t len;
 
   if (shape_of(image, &s) < 0) return -1;
   if (!path) return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_img_png_write: no path (NULL)");
-  out = (uint8_t *)malloc(png_encode_bound(s.height, s.row_bytes));
-  if (!out) {
-    return gpu_core_fail(GPU_CORE_NO_MEMORY, "no host memory to encode a PNG file of %u x %u pixels",
-                         (unsigned)s.width, (unsigned)s.height);
+  {
+    const size_t sizes[BUF_COUNT] = {(size_t)s.height * s.row_bytes, png_work_size(s.height, s.row_bytes),
+                                     png_encode_bound(s.height, s.row_bytes)};
+    if (buffers_begin(&b, sizes, &s) < 0) return -1;
   }
-  len = encode(image, &s, out);
-  if (len >= 0 && write_file(path, out, (size_t)len) != 0) {
+  len = encode(image, &s, &b, b.p[BUF_FILE]);
+  if (len >= 0 && write_file(path, b.p[BUF_FILE], (size_t)len) != 0) {
     /* The record keeps errno as it is now: Errno::ENOENT and the like where
      * the form has them. */
     len = gpu_core_fail(GPU_CORE_IO, "%s", path);
   }
-  free(out);
+  buffers_end(&b);
   return len;
 }
 

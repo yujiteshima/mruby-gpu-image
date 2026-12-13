@@ -22,5 +22,6 @@ long img_named_fail(const char *fn);
 /* Give the kept pipelines and buffers back (gpu_img_shutdown). */
 void img_colormap_release(void);
 void img_ndimage_release(void);
+void img_png_release(void);    /* the host buffers of PNG (png.c) */
 
 #endif
