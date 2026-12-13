@@ -137,7 +137,7 @@ The GPU adds in float32, and SciPy in float64, rounding once at the end. For eac
 - 16 × 2⁻²⁴ × M for `zoom` with `order: 1`;
 - 0 for `zoom` with `order: 0`: the values are SciPy's, bit for bit, with -0.0 becoming +0.0 as it does there.
 
-Where SciPy gives NaN the result is NaN, and where it gives an infinity, the same infinity. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes SciPy's results, with these tolerances, for the tests. The committed file has 123 cases. 1,500 random ones had images of 1 to 200 pixels on a side, kernels of up to 9 × 9 and Gaussians of up to 73 taps, with NaN, infinities and -0.0 among the values. On an Apple M6 the largest difference in all of them was 36 % of the bound for `gaussian_filter`, 14 % for `zoom` and 2 % for `correlate` and `convolve`.
+Where SciPy gives NaN the result is NaN, and where it gives an infinity, the same infinity. [tools/ndimage_fixtures.py](tools/ndimage_fixtures.py) writes SciPy's results, with these tolerances, for the tests. The committed file has 123 cases. 1,500 random ones had images of 1 to 200 pixels on a side, kernels of up to 9 × 9 and Gaussians of up to 73 taps, with NaN, infinities and -0.0 among the values. On an Apple M6 the largest difference in all of them was 36 % of the bound for `gaussian_filter`, 13 % for `zoom` and 2 % for `correlate` and `convolve`. On a Raspberry Pi 5, in 1,000 of them, it was 36 %, 19 % and 2 %.
 
 Not within the bound:
 
@@ -225,24 +225,22 @@ It opens the file without `O_TRUNC`, writes the PNG over the old bytes, and cuts
 
 Two shaders make the filters. [shader/filter_y.comp](shader/filter_y.comp) takes a kernel of more than one row: `gaussian_filter`'s pass down the columns, `correlate` and `convolve`, and the copy. [shader/filter_x.comp](shader/filter_x.comp) takes a kernel of one row: the pass along the rows. Each invocation makes several output pixels:
 
-- filter_y makes 4 pixels of a column. It makes 2 with a kernel of more than one column and at most 9 weights, 1 with a larger one, and 8 for the copy.
+- filter_y makes 4 pixels of a column with a kernel of one column, 2 with a kernel of more columns and at most 9 weights, 1 with a larger one, and 8 for the copy.
 - filter_x makes 4 pixels of a row.
+- With a `GPU::SFloat` kernel, whose weights the shader tests as it runs, an invocation makes 2 pixels for a kernel of one row or one column, and 1 for a larger one.
+- A pass that is a loop (below) makes 1.
 
 The pixels of an invocation share their input: 4 pixels of a pass of k taps read k + 3 values between them instead of 4k. The 64 invocations of a workgroup are neighbouring columns. Each read of filter_y is therefore 64 neighbouring floats. filter_x's reads are 4 floats apart, in the same cache lines.
 
-What a shader computes is decided before it runs. The mode, the flags, the kernel's extents and where the kernel sits are specialization constants. The flags are `correlate`'s leaving out of weights, `convolve`'s flip and the copy. C API 0.1 of mruby-gpu-runtime takes no specialization. So the binding writes the values into a copy of the shader's SPIR-V, as the defaults of its `OpSpecConstant` instructions. It keeps the pipeline for the next call with the same values, up to 32 pipelines. The driver then compiles the case at hand:
+What a shader computes is decided before it runs. The mode, the flags, the kernel's extents and where the kernel sits are specialization constants. The flags are `correlate`'s leaving out of weights, `convolve`'s flip, the copy and the loop. With weights given as an Array, the host knows which weights SciPy leaves out, and two more constants, a bit for each of up to 64 weights, say which: the shader then has no code for those taps. C API 0.1 of mruby-gpu-runtime takes no specialization. So the binding writes the values into a copy of the shader's SPIR-V, as the defaults of its `OpSpecConstant` instructions. It keeps the pipeline for the next call with the same values, up to 32 pipelines. The driver then compiles the case at hand:
 
-- The loops over the taps have a known count. They are unrolled for up to 64 weights.
+- The loops over the taps have a known count, and are unrolled.
 - A mode is a few selects.
 - Nothing branches for each pixel or tap.
 
 A tap past an edge has its index folded back once, with selects (V3D has no integer division). Only a kernel larger than the image can reach more than a period past an edge. Such a kernel gets a variant of the shader that takes the index modulo the period, and a 33-tap Gaussian on an image of 4 pixels gives SciPy's result. The invocations past the last column or row compute the last one and store nothing, instead of returning early, so every branch stays uniform.
 
-The first version of this work had one shader for every case. It read its case from push constants and made one pixel per invocation. On the Raspberry Pi 5 it took 198 ms for `gaussian_filter(frame, 2.0)`, about 20 ns for each tap of each pixel:
-
-- V3D, the Pi's GPU, runs both sides of a branch whose lanes disagree. After the early return of the lanes past the edge, every branch counted as one.
-- The weights were read through the texture unit, one tap at a time, each read waiting for the one before.
-- The shader had 953 instructions and 54 temporaries, so the driver ran 2 threads per QPU instead of 4.
+Three kinds of pass are a loop instead, over chunks of 8 unrolled taps whose reads overlap: a kernel of more than 64 weights, a kernel larger than the image, and mode `constant` with 8 taps or more in one row or one column. Unrolled, they would need more registers than the Raspberry Pi 5's GPU has for 4 threads ([below](#what-the-raspberry-pi-5-needed)).
 
 `gaussian_filter` is separable, so it is two dispatches: axis 0 into an intermediate float32 image, then axis 1 of that. Each pixel then reads 2 × (2r + 1) taps instead of (2r + 1)². SciPy works the same way and rounds its intermediate image to float32 too, which keeps the two results close. The intermediate image is one buffer kept from call to call. Each call's first dispatch writes it and its second reads it, and the runtime runs the dispatches of a batch in the order they were recorded, each after the one before has finished, so a later call does not disturb one still waiting in the batch.
 
@@ -254,17 +252,58 @@ The weights and the tables are kept in eight buffers, by their content. A buffer
 
 Zooming is separable as well: which input rows an output row reads, and with which weights, does not depend on the column. The host works out, for each output row and each output column, the two input indices and their weights, the way SciPy's `NI_ZoomShift` does in float64: the coordinate `k (n − 1) / (m − 1)`, or `(k + ½) n / m − ½` with `grid_mode`, `map_coordinate` for the mode, and the indices the spline takes at the edges. [shader/zoom.comp](shader/zoom.comp) reads two entries of that table and one or four pixels. The pixels chosen are SciPy's on every device, however it rounds float32, and `order: 0` copies SciPy's values exactly. The order is a specialization constant, and each invocation makes 4 pixels of a column, with one entry of the columns' table between them. The table of a 640 × 480 output is 4,480 words, 18 kB.
 
-On a 640 × 480 frame, after a second of warm-up ([tools/bench_ndimage.rb](tools/bench_ndimage.rb); the median of 50 calls, GPU time from `GPU.profile`'s timestamps, and the wall time of the call and its `GPU.sync`):
+### What the Raspberry Pi 5 needed
 
-| | GPU, Apple M6 | wall, Apple M6 |
-|---|---|---|
-| `gaussian_filter(frame, 1.0)`, two dispatches | 31 µs | 0.14 ms |
-| `gaussian_filter(frame, 2.0)` | 45 µs | 0.15 ms |
-| `gaussian_filter(frame, 4.0)` | 72 µs | 0.18 ms |
-| `zoom(frame, 0.5, order: 1)` | 10 µs | 0.14 ms |
-| `zoom(frame, 2, order: 1)`, 1280 × 960 | 31 µs | 0.22 ms |
-| `correlate(frame, 3x3)` | 20 µs | 0.11 ms |
-| `convolve(frame, 5x5)`, an Array or a `GPU::SFloat` | 44 µs | 0.15 ms |
+The Raspberry Pi 5's GPU, V3D 7.1 with Mesa's V3DV driver, is the device these functions have to be fast on. The first version had one shader for every case, which read its case from push constants and made one pixel per invocation, and `gaussian_filter(frame, 2.0)` took 199 ms there. It takes 9.9 ms now. The driver's own reports showed what to change: with `MESA_SHADER_CACHE_DISABLE=true`, `V3D_DEBUG=shaderdb` prints the instructions, threads, loops and registers of each shader the driver compiles, and `V3D_DEBUG=qpu` its code.
+
+1. **Both sides of a branch run.** V3D runs both sides of a branch whose lanes disagree. In the first version, after the early return of the lanes past the edge, every branch counted as one. The case is now in specialization constants, and nothing branches for each pixel.
+2. **Fewer registers, more threads.** The first version's shader had 953 instructions and 54 temporaries, so the driver ran 2 threads on each QPU instead of 4, with fewer reads in flight to hide each other's wait.
+3. **A local array is memory.** The next version kept the sums of an invocation's pixels in `float acc[8]`. The driver moves an array that a loop indexes into scratch memory before it unrolls the loop (`nir_lower_vars_to_scratch` runs before `nir_opt_loop_unroll`), so after unrolling every `acc[r] +=` was still a read, a write and a wait for the write through the texture unit: a 17-tap pass had 92 reads where 20 are needed, 80 writes and 73 waits. The sums are now eight variables, which took `gaussian_filter(frame, 2.0)` from 38 ms to 9.9 ms.
+4. **Unrolled code has to fit in 4 threads.** When it needs more registers than 4 threads have, about 32 temporaries, the driver does not drop to 2 threads: it compiles the shader again with the loops rolled up, and keeps 4. The rolled loop waits for each tap's read before the next, at about 45 instructions a tap. Without the scratch memory's writes in the way, the scheduler started all 25 reads of `convolve` 5 × 5 together, which then no longer fit, and it went from 37 to 69 ms; `correlate` 3 × 3 took 23 ms. Leaving the weights out at compile time, instead of testing each, made both fit again: 10.1 and 4.2 ms. The passes that still did not fit are loops of 8 unrolled taps, which took a 73-tap Gaussian from 200 to 89 ms and the 17 taps of mode `constant` from 56 to 23 ms.
+5. **The weights come through the uniform stream.** Once the taps are unrolled, each weight's offset is a constant, and the driver reads the weights with `ldunifa`, not through the texture unit.
+
+On a 640 × 480 frame ([tools/bench_ndimage.rb](tools/bench_ndimage.rb): the median of 50 calls, GPU time from `GPU.profile`'s timestamps), version by version:
+
+| Raspberry Pi 5, GPU time | one shader | sums in an array | sums in variables | now |
+|---|---|---|---|---|
+| `gaussian_filter(frame, 1.0)`, two dispatches | 113 ms | 19.8 ms | 6.3 ms | 6.9 ms |
+| `gaussian_filter(frame, 2.0)` | 199 ms | 38.2 ms | 9.9 ms | 9.9 ms |
+| `gaussian_filter(frame, 4.0)` | 351 ms | 70.1 ms | 17.9 ms | 17.9 ms |
+| `zoom(frame, 0.5, order: 1)` | 2.7 ms | 1.4 ms | 0.91 ms | 0.91 ms |
+| `zoom(frame, 2, order: 1)`, 1280 × 960 | 34.7 ms | 18.3 ms | 12.6 ms | 11.9 ms |
+| `zoom(frame, 2, order: 0)` | 22.1 ms | 13.2 ms | 9.4 ms | 9.3 ms |
+| `correlate(frame, 3x3)` | 57.4 ms | 34.7 ms | 23.0 ms | 4.2 ms |
+| `convolve(frame, 5x5)` | 136 ms | 36.9 ms | 68.9 ms | 10.1 ms |
+| `convolve(frame, 5x5)`, a `GPU::SFloat` kernel | 135 ms | 36.0 ms | 68.7 ms | 68.8 ms |
+
+The last two columns run the same shaders for `gaussian_filter` and `zoom`: 6.3 and 6.9 ms are two runs of them. Calls of less than 3 ms vary by up to 40 % from run to run.
+
+What the driver made of four passes: instructions, threads and the loops left after unrolling, then the texture unit's reads, writes and waits for a write in the code (a loop's counted once):
+
+| | one shader | sums in an array | sums in variables | now |
+|---|---|---|---|---|
+| `gaussian_filter` 2.0, axis 0 | 953, 2 threads, 4 loops; 5, 2, 2 | 633, 4, 0; 92, 80, 73, scratch | 320, 4, 0; 20, 4, 4 | the same |
+| `correlate` 3 × 3 | the same shader | 157, 4, 5; 3, 4, 3, scratch | 152, 4, 2; 1, 2, 2 | 140, 4, 0; 12, 2, 2 |
+| `convolve` 5 × 5 | the same shader | 556, 4, 0; 51, 34, 27, scratch | 104, 4, 2; 1, 1, 1 | 176, 4, 0; 21, 1, 1 |
+| `zoom`, order 1 | 232, 4, 0; 13, 3, 3 | 283, 4, 0; 40, 8, 8, scratch | 254, 2, 0; 36, 4, 4 | the same |
+
+### Speed
+
+On a 640 × 480 frame, the median of 50 calls ([tools/bench_ndimage.rb](tools/bench_ndimage.rb)): GPU time from `GPU.profile`'s timestamps, and the wall time of the call and its `GPU.sync`. On the M6, after a second of warm-up.
+
+| | GPU, Raspberry Pi 5 | wall, Raspberry Pi 5 | GPU, Apple M6 | wall, Apple M6 |
+|---|---|---|---|---|
+| `gaussian_filter(frame, 1.0)`, two dispatches | 6.9 ms | 7.0 ms | 32 µs | 0.16 ms |
+| `gaussian_filter(frame, 2.0)` | 9.9 ms | 10.0 ms | 45 µs | 0.15 ms |
+| `gaussian_filter(frame, 4.0)` | 17.9 ms | 18.1 ms | 72 µs | 0.20 ms |
+| `zoom(frame, 0.5, order: 1)` | 0.91 ms | 1.2 ms | 11 µs | 0.14 ms |
+| `zoom(frame, 2, order: 1)`, 1280 × 960 | 11.9 ms | 13.0 ms | 31 µs | 0.19 ms |
+| `zoom(frame, 2, order: 0)` | 9.3 ms | 9.5 ms | 28 µs | 0.19 ms |
+| `correlate(frame, 3x3)` | 4.2 ms | 4.8 ms | 12 µs | 0.13 ms |
+| `convolve(frame, 5x5)` | 10.1 ms | 11.1 ms | 35 µs | 0.16 ms |
+| `convolve(frame, 5x5)`, a `GPU::SFloat` kernel | 68.8 ms | 68.6 ms | 44 µs | 0.16 ms |
+
+The Pi takes about 90 times as long as the M6 to copy a frame, and about 220 times as long for `gaussian_filter`. Three cases take 7 to 12 times that on the Pi: a `GPU::SFloat` kernel of more than one row and one column (above), and `correlate` 3 × 3 and `convolve` 5 × 5 in mode `constant`, 23.7 and 69 ms. Their unrolled code, with a test of each weight or of each tap against the edge, does not fit in 4 threads either, and as a loop a tap of such a kernel divides to find its row and column. See [What is fixed, and what is open](#what-is-fixed-and-what-is-open).
 
 On the M6, `gaussian_filter` takes about 16 µs plus 0.9 µs per tap of its two passes on such a frame. The first version took 4 µs per tap, at 74, 126 and 233 µs for the three sigmas. Without the warm-up the first calls took three times as long: the GPU runs slowly until it has been busy for a while. The first call with new constants also compiles a pipeline.
 
@@ -278,6 +317,9 @@ The C that decides what the GPU computes is in [src/core/](src/core/): plain C w
 - Reversed colormaps (`viridis_r`), a `bad:` color for NaN, RGBA and 16-bit PNGs, and reading PNG files are not there.
 - The filters and `zoom` take float32 with two dimensions. `GPU::UInt8` in and out, as SciPy does it, and more dimensions can come later.
 - `zoom` with `order:` 2 to 5 (B-splines, with SciPy's prefilter), and scipy.ndimage's other functions (`uniform_filter`, `median_filter`, `shift`, `rotate`, `affine_transform`, ...) are not there.
+- On the Raspberry Pi 5, a kernel of more than one row and one column is slow in two cases, because its unrolled code does not fit in 4 threads and V3D's compiler rolls the loops up again. With a `GPU::SFloat` kernel the shader tests each weight as it runs, and `convolve(frame, 5x5)` takes 69 ms with one, against 10 ms with an Array; the host could make the mask from the kernel only by reading it back, which would end the batch. In mode `constant` each tap is tested against the edge, and `correlate` 3 × 3 takes 23.7 ms and `convolve` 5 × 5 69 ms. Splitting such a kernel into rows, each a pass of one row, may fit.
+- `zoom` with `order: 1` runs 2 threads on V3D (51 temporaries), and a kernel larger than the image, which loops with the general fold, also 2.
+- The loop over a kernel of more than one row and one column (more than 64 weights, or larger than the image) divides each tap's index to find its row and column.
 
 ## Requirements
 
@@ -349,6 +391,7 @@ It prints the number of pairs it compared and exits with 1 if a table differs. C
 ## Verified on
 
 - **macOS**, Apple M-series GPU through MoltenVK: the tests pass on mruby 3.4.0 and 4.0.0.
+- **Raspberry Pi 5**, V3D 7.1.10.2 through Mesa's V3DV, Ubuntu with Linux 6.8: the tests pass on mruby 4.0.0, and so do 1,000 random cases against SciPy.
 
 Progress is tracked in the [GitHub Project](https://github.com/users/yujiteshima/projects/3).
 
