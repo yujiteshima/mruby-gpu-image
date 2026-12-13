@@ -5,6 +5,17 @@
 
 #include "gpu_image_core.h"
 
+#include <math.h>
+
+/* `v` as the core's messages print it: a NaN without its sign bit, so that
+ * every NaN prints as "nan", as Ruby prints NaN without a sign. %g shows the
+ * bit with glibc ("-nan"), and a NaN can have it: 0 * inf and 0.0 / 0.0 do
+ * in C on x86-64, in the core's own arithmetic and in the form for Spinel.
+ * Every double that a message of the core prints goes through this. */
+static inline double img_shown(double v) {
+  return isnan(v) ? fabs(v) : v;
+}
+
 /* `buf` is an array of `dtype` (a GPU_CORE_DTYPE_ value) that is not
  * complex; `what` names it in the message (GPU_CORE_TYPE). 0 or -1. A
  * binding has checked the class of the object before, with a message that

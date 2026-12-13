@@ -14,7 +14,7 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
-#include "gpu_image_core.h"
+#include "gpu_image_core_internal.h"
 
 /* The shaders keep the sums of at most 8 pixels. */
 #if GPU_IMG_FILTER_Y_ROWS < 1 || GPU_IMG_FILTER_Y_ROWS > 8 || GPU_IMG_FILTER_2D_ROWS < 1 || \
@@ -39,15 +39,6 @@ static uint32_t bits_of(float f) {
   return bits;
 }
 
-/* v as a message prints it: a NaN without its sign bit, so that every NaN
- * prints as "nan". Ruby shows a NaN without a sign, but %g shows the bit
- * with glibc ("-nan"), and a NaN may have it: 0.0 / 0.0 does on x86-64 in
- * C, and so in the form for Spinel, where mruby's 0.0 / 0.0 is NAN.
- * colormap.c has the same function. */
-static double shown(double v) {
-  return isnan(v) ? fabs(v) : v;
-}
-
 /* v rounded to float32 as an IEEE conversion rounds: to the nearest, and to
  * infinity only from halfway past FLT_MAX. (In C, converting a value beyond
  * FLT_MAX is undefined.) */
@@ -64,7 +55,7 @@ static float to_float(double v) {
 static long cval_bits(double cval, uint32_t *out) {
   *out = 0; /* GCC cannot see that gpu_core_fail() returns -1 */
   if (isfinite(cval) && fabs(cval) > (double)FLT_MAX) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "cval must be a float32 value, got %g", cval);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "cval must be a float32 value, got %g", img_shown(cval));
   }
   *out = bits_of(to_float(cval));
   return 0;
@@ -253,13 +244,13 @@ long gpu_img_gaussian_axis(double sigma, long order, double truncate, long radiu
                            long *radius_out) {
   double lw;
   if (!isfinite(sigma) || sigma < 0.0) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "sigma must be a finite number, 0 or more, got %g", shown(sigma));
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "sigma must be a finite number, 0 or more, got %g", img_shown(sigma));
   }
   if (order < 0 || order > GPU_IMG_MAX_ORDER) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "order must be 0 to %ld, got %ld", GPU_IMG_MAX_ORDER, order);
   }
   if (!isfinite(truncate)) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "truncate must be a finite number, got %g", shown(truncate));
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "truncate must be a finite number, got %g", img_shown(truncate));
   }
   if (radius < -1 || radius > GPU_IMG_MAX_RADIUS) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "radius must be 0 to %ld, got %ld", GPU_IMG_MAX_RADIUS, radius);
@@ -276,11 +267,12 @@ long gpu_img_gaussian_axis(double sigma, long order, double truncate, long radiu
   if (lw >= (double)(GPU_IMG_MAX_RADIUS + 1)) {
     return gpu_core_fail(GPU_CORE_ARGUMENT,
                          "truncate * sigma gives a radius of %.0f, more than %ld; give radius: instead",
-                         floor(lw), GPU_IMG_MAX_RADIUS);
+                         img_shown(floor(lw)), GPU_IMG_MAX_RADIUS);
   }
   if (lw <= -1.0) {
     return gpu_core_fail(GPU_CORE_ARGUMENT,
-                         "the radius must be 0 or more, and int(truncate * sigma + 0.5) is %.0f", ceil(lw));
+                         "the radius must be 0 or more, and int(truncate * sigma + 0.5) is %.0f",
+                         img_shown(ceil(lw)));
   }
   *radius_out = (long)lw;
   return 1;
@@ -310,7 +302,7 @@ long gpu_img_gaussian_weights(double sigma, long order, long radius, double *out
   if (radius < 0 || radius > GPU_IMG_MAX_RADIUS || order < 0 || order > GPU_IMG_MAX_ORDER ||
       !(sigma > 0.0) || !isfinite(sigma)) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "no Gaussian of sigma %g, order %ld and radius %ld",
-                         sigma, order, radius);
+                         img_shown(sigma), order, radius);
   }
   sigma2 = sigma * sigma;
   c = -0.5 / sigma2;
@@ -357,7 +349,7 @@ long gpu_img_gaussian_weights(double sigma, long order, long radius, double *out
 static long weight_bits(double w, long skip, uint32_t *out) {
   float f;
   if (isfinite(w) && fabs(w) > (double)FLT_MAX) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "the weight %g does not fit in float32", w);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "the weight %g does not fit in float32", img_shown(w));
   }
   if (skip && !(fabs(w) > DBL_EPSILON)) {   /* NaN too */
     *out = 0;
@@ -507,7 +499,7 @@ long gpu_img_gaussian_pass(long height, long width, long axis, double sigma, lon
     if (!isfinite(scratch[i]) || weight_bits(scratch[i], 0, &weights[i]) < 0) {
       return gpu_core_fail(GPU_CORE_ARGUMENT,
                            "sigma %g and order %ld give a weight of %g, which does not fit in float32",
-                           sigma, order, scratch[i]);
+                           img_shown(sigma), order, img_shown(scratch[i]));
     }
   }
   /* correlate1d with origin 0: tap k of n reads index i + k - n / 2. */
@@ -582,13 +574,13 @@ long gpu_img_correlate_pass(long height, long width, long kh, long kw, long orig
 long gpu_img_zoom_extent(long n, double zoom, long *out) {
   double r;
   if (!isfinite(zoom) || zoom < 0.0) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom must be a finite number, 0 or more, got %g", shown(zoom));
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom must be a finite number, 0 or more, got %g", img_shown(zoom));
   }
   r = round_half_even((double)n * zoom);
   if (r > (double)INT32_MAX) {
     return gpu_core_fail(GPU_CORE_ARGUMENT,
                          "zoom %g makes an axis of %ld pixels %.0f pixels long, more than %ld",
-                         zoom, n, r, (long)INT32_MAX);
+                         img_shown(zoom), n, img_shown(r), (long)INT32_MAX);
   }
   *out = (long)r;
   return 0;

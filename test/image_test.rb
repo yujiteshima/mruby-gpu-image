@@ -879,6 +879,16 @@ else
   assert_raise("truncate * sigma too large -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1e5) }
   assert_raise("a negative radius from truncate -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 2, truncate: -1) }
   assert_raise("weights beyond float32 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1e-10, order: 4) }
+  # A weight that comes out NaN prints as nan. The core computes it, and on
+  # x86-64 the NaN of 0 * inf has its sign bit set, which %g prints as -nan
+  # with glibc.
+  begin
+    GPU::Image.gaussian_filter(small, 1.0e-10, order: 32, radius: 1)
+    ng("a NaN weight -> ArgumentError", "nothing was raised")
+  rescue ArgumentError => e
+    assert_true("a NaN weight -> ArgumentError that prints it as nan",
+                e.message.end_with?("give a weight of nan, which does not fit in float32"), e.message)
+  end
   assert_raise("an unknown mode -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 1, mode: :clamp) }
   assert_raise("a mode that is a number -> TypeError", TypeError) { GPU::Image.correlate(small, k33, mode: 2) }
   assert_raise("cval beyond float32 -> ArgumentError", ArgumentError) { GPU::Image.correlate(small, k33, mode: :constant, cval: 1e39) }
