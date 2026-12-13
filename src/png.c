@@ -1,74 +1,46 @@
 /* png.c -- GPU::Image.encode_png and GPU::Image.write_png.
  *
- * The encoder is host code with no library behind it: PNG's row filters, an
- * LZ77 matcher, deflate with the fixed Huffman codes (RFC 1951, block type
- * 1) or, for data that those would make larger, stored blocks, and the two
- * checksums, CRC-32 and Adler-32. README.md, "Design", says why.
+ * The encoder is host code with no library behind it: a PNG row filter
+ * chosen for each image, an LZ77 matcher, deflate with the fixed Huffman
+ * codes (RFC 1951, block type 1) or, for data that those would make larger,
+ * stored blocks, and the two checksums, CRC-32 and Adler-32. README.md,
+ * "Design", says why.
  *
  * Its output is a function of the pixels alone, the same on every platform,
  * so the tests compare whole files with the references in test/reference.
  */
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* tools/bench_png.c defines PNG_ENCODER_ONLY and includes this file for the
+ * encoder alone, which needs nothing of mruby. */
+#ifndef PNG_ENCODER_ONLY
 #include "image_internal.h"
 #include <mruby/error.h>
 #include <errno.h>
 #include <stdio.h>
-#include <string.h>
+#endif
 
 /* ---- deflate ---- */
 
 #define WINDOW_SIZE 32768u
 #define HASH_BITS   15
 #define HASH_SIZE   (1u << HASH_BITS)
-#define MIN_MATCH   3u
+/* The shortest match the matcher takes. Deflate allows three bytes, but
+ * positions are found by a hash of four: with three, the lists of earlier
+ * positions are long and most of their entries lead nowhere, so the files
+ * came out larger and took longer. */
+#define MIN_MATCH   4u
 #define MAX_MATCH   258u
-/* How many earlier positions with the same hash are tried for one match. */
-#define MAX_CHAIN   48
-/* A match of three bytes this far back can cost more bits than three
- * literals, so it is not taken (zlib's TOO_FAR). */
-#define TOO_FAR     4096u
-
-/* The work area: the filtered rows, one scratch row, and the matcher's
- * tables. `head` has the last position of each hash plus one (0: none), and
- * `prev` the position before it with the same hash, for the positions of the
- * window. */
-typedef struct {
-  uint32_t head[HASH_SIZE];
-  uint32_t prev[WINDOW_SIZE];
-} match_tables;
-
-typedef struct {
-  uint8_t *out;
-  size_t   at;
-  uint32_t bits;    /* bits not yet written, lowest first */
-  int      count;   /* how many */
-} bit_writer;
-
-static void put_bits(bit_writer *w, uint32_t value, int count) {
-  w->bits |= value << w->count;
-  w->count += count;
-  while (w->count >= 8) {
-    w->out[w->at++] = (uint8_t)w->bits;
-    w->bits >>= 8;
-    w->count -= 8;
-  }
-}
-
-/* A Huffman code goes out with its highest bit first. */
-static void put_code(bit_writer *w, uint32_t code, int count) {
-  uint32_t reversed = 0;
-  for (int i = 0; i < count; i++) {
-    reversed = (reversed << 1) | ((code >> i) & 1u);
-  }
-  put_bits(w, reversed, count);
-}
-
-/* The fixed code of a literal/length symbol, 0..287 (RFC 1951, 3.2.6). */
-static void put_symbol(bit_writer *w, uint32_t symbol) {
-  if (symbol < 144)      put_code(w, 0x30 + symbol, 8);
-  else if (symbol < 256) put_code(w, 0x190 + (symbol - 144), 9);
-  else if (symbol < 280) put_code(w, symbol - 256, 7);
-  else                   put_code(w, 0xC0 + (symbol - 280), 8);
-}
+/* How many earlier positions with the same hash are tried for one match.
+ * The time of an encoding grows with it and the file shrinks; README.md,
+ * "Design", has the numbers. */
+#ifndef PNG_MAX_CHAIN
+#define PNG_MAX_CHAIN 16
+#elif PNG_MAX_CHAIN < 1
+#error "PNG_MAX_CHAIN must be at least 1"
+#endif
 
 static const uint16_t length_base[29] = {
   3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -87,65 +59,208 @@ static const uint8_t dist_extra[30] = {
   7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
-static void put_match(bit_writer *w, uint32_t length, uint32_t distance) {
-  int l = 28, d = 29;
-  while (length_base[l] > length) l--;
-  while (dist_base[d] > distance) d--;
-  put_symbol(w, 257 + (uint32_t)l);
-  if (length_extra[l]) put_bits(w, length - length_base[l], length_extra[l]);
-  put_code(w, (uint32_t)d, 5);
-  if (dist_extra[d]) put_bits(w, distance - dist_base[d], dist_extra[d]);
+/* What goes out for each literal, length and distance: the bits in the order
+ * they are written, and how many there are. A Huffman code goes out with
+ * its highest bit first, so it is kept reversed; the extra bits of a length
+ * or a distance follow their code. */
+typedef struct {
+  uint16_t literal[257];        /* a literal byte, and 256: the end of the block */
+  uint8_t  literal_bits[257];
+  uint16_t length[MAX_MATCH + 1];   /* a match's length: its code and extra bits */
+  uint8_t  length_bits[MAX_MATCH + 1];
+  uint8_t  dist_code_near[512]; /* the code of distance d: [d - 1] up to 512, */
+  uint8_t  dist_code_far[256];  /* [(d - 1) >> 7] above */
+  uint8_t  dist_code_rev[30];   /* the 5-bit code, reversed */
+} code_tables;
+
+/* The start of the work area: the matcher's tables, and the tables of the
+ * codes and of the CRC, which png_encode() fills on every call. They take
+ * a few microseconds, and so the encoder keeps nothing between two calls
+ * and shares nothing between two threads.
+ *
+ * `head` has the last position of each hash plus one (0: none), and `prev`
+ * the position before it with the same hash, for the positions of the
+ * window. */
+typedef struct {
+  uint32_t    head[HASH_SIZE];
+  uint32_t    prev[WINDOW_SIZE];
+  uint32_t    crc[256];
+  code_tables codes;
+} encoder_tables;
+
+static uint32_t reverse_bits(uint32_t code, int count) {
+  uint32_t reversed = 0;
+  for (int i = 0; i < count; i++) {
+    reversed = (reversed << 1) | ((code >> i) & 1u);
+  }
+  return reversed;
 }
 
-static uint32_t hash3(const uint8_t *p) {
-  uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+/* The fixed code of a literal/length symbol, 0..287 (RFC 1951, 3.2.6),
+ * reversed, and its length. */
+static uint32_t fixed_code(uint32_t symbol, int *count) {
+  if (symbol < 144)      { *count = 8; return reverse_bits(0x30 + symbol, 8); }
+  else if (symbol < 256) { *count = 9; return reverse_bits(0x190 + (symbol - 144), 9); }
+  else if (symbol < 280) { *count = 7; return reverse_bits(symbol - 256, 7); }
+  else                   { *count = 8; return reverse_bits(0xC0 + (symbol - 280), 8); }
+}
+
+static void make_tables(encoder_tables *t) {
+  code_tables *codes = &t->codes;
+  int count;
+
+  for (uint32_t symbol = 0; symbol <= 256; symbol++) {
+    codes->literal[symbol] = (uint16_t)fixed_code(symbol, &count);
+    codes->literal_bits[symbol] = (uint8_t)count;
+  }
+  for (uint32_t length = 3; length <= MAX_MATCH; length++) {
+    int l = 28;
+    uint32_t code;
+    while (length_base[l] > length) l--;
+    code = fixed_code(257 + (uint32_t)l, &count);
+    codes->length[length] = (uint16_t)(code | ((length - length_base[l]) << count));
+    codes->length_bits[length] = (uint8_t)(count + length_extra[l]);
+  }
+  for (uint32_t d = 0; d < 30; d++) {
+    uint32_t first = dist_base[d];
+    uint32_t last = first + (1u << dist_extra[d]) - 1;
+    /* Above 512, a code covers a multiple of 128 distances. */
+    for (uint32_t distance = first; distance <= last && distance <= 512; distance++) {
+      codes->dist_code_near[distance - 1] = (uint8_t)d;
+    }
+    if (first > 512) {
+      for (uint32_t i = (first - 1) >> 7; i <= (last - 1) >> 7; i++) {
+        codes->dist_code_far[i] = (uint8_t)d;
+      }
+    }
+    codes->dist_code_rev[d] = (uint8_t)reverse_bits(d, 5);
+  }
+
+  for (uint32_t n = 0; n < 256; n++) {
+    uint32_t c = n;
+    for (int k = 0; k < 8; k++) c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    t->crc[n] = c;
+  }
+}
+
+typedef struct {
+  uint8_t *out;
+  size_t   at;
+  uint64_t bits;    /* bits not yet written, lowest first */
+  int      count;   /* how many: fewer than 32 between two calls */
+} bit_writer;
+
+/* Add the lowest `count` bits of `value`, at most 32 of them. Four bytes go
+ * out at a time, lowest first; flush_bits() writes what is left. */
+static inline void put_bits(bit_writer *w, uint32_t value, int count) {
+  w->bits |= (uint64_t)value << w->count;
+  w->count += count;
+  if (w->count >= 32) {
+    uint32_t v = (uint32_t)w->bits;
+    w->out[w->at]     = (uint8_t)v;
+    w->out[w->at + 1] = (uint8_t)(v >> 8);
+    w->out[w->at + 2] = (uint8_t)(v >> 16);
+    w->out[w->at + 3] = (uint8_t)(v >> 24);
+    w->at += 4;
+    w->bits >>= 32;
+    w->count -= 32;
+  }
+}
+
+/* Write the remaining bits, with zeros up to the next whole byte. */
+static void flush_bits(bit_writer *w) {
+  while (w->count > 0) {
+    w->out[w->at++] = (uint8_t)w->bits;
+    w->bits >>= 8;
+    w->count -= 8;
+  }
+  w->bits = 0;
+  w->count = 0;
+}
+
+static inline void put_literal(bit_writer *w, const code_tables *codes, uint32_t symbol) {
+  put_bits(w, codes->literal[symbol], codes->literal_bits[symbol]);
+}
+
+static inline void put_match(bit_writer *w, const code_tables *codes,
+                             uint32_t length, uint32_t distance) {
+  uint32_t d = distance <= 512 ? codes->dist_code_near[distance - 1]
+                               : codes->dist_code_far[(distance - 1) >> 7];
+  put_bits(w, codes->length[length], codes->length_bits[length]);
+  put_bits(w, codes->dist_code_rev[d] | ((distance - dist_base[d]) << 5), 5 + dist_extra[d]);
+}
+
+/* From single bytes, so that the result does not depend on the byte order. */
+static inline uint32_t hash4(const uint8_t *p) {
+  uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+               ((uint32_t)p[3] << 24);
   return (v * 0x9E3779B1u) >> (32 - HASH_BITS);
 }
 
-static void remember(match_tables *t, const uint8_t *data, uint32_t pos) {
-  uint32_t h = hash3(data + pos);
+static inline void remember(encoder_tables *t, const uint8_t *data, uint32_t pos) {
+  uint32_t h = hash4(data + pos);
   t->prev[pos & (WINDOW_SIZE - 1)] = t->head[h];
   t->head[h] = pos + 1;
 }
 
-/* The bytes of a zlib stream that holds `len` bytes in stored blocks: the
- * header, five bytes for each block of up to 65535 bytes, and the checksum. */
-static size_t stored_size(uint32_t len) {
-  return 2 + 5 * (((size_t)len + 65534) / 65535) + len + 4;
+/* How many bytes at `a` and at `b` are the same, up to `limit`. */
+static inline uint32_t match_length(const uint8_t *a, const uint8_t *b, uint32_t limit) {
+  uint32_t n = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  /* Eight bytes at a time: the lowest bit that differs is in the first byte
+   * that differs. The result is the same as the loop's below. */
+  while (n + 8 <= limit) {
+    uint64_t x, y;
+    memcpy(&x, a + n, 8);
+    memcpy(&y, b + n, 8);
+    if (x != y) return n + (uint32_t)(__builtin_ctzll(x ^ y) >> 3);
+    n += 8;
+  }
+#endif
+  while (n < limit && a[n] == b[n]) n++;
+  return n;
 }
 
-/* Write `data` (at least one byte) as one zlib stream (RFC 1950) and return
- * its size. The stream holds one deflate block with the fixed codes, or, when
- * that would be larger, as it is for noise, stored blocks. A byte costs at
- * most 9 bits with the fixed codes, so the stream is never more than
- * len + len / 8 + 16 bytes. */
-static size_t zlib_compress(const uint8_t *data, uint32_t len, match_tables *t, uint8_t *out) {
-  bit_writer w = { out, 0, 0, 0 };
-  uint32_t s1 = 1, s2 = 0;
-  uint32_t pos = 0;
+/* A deflate block with the fixed codes is written in three steps:
+ * deflate_begin(), deflate_bytes() for the bytes, deflate_end(). The image's
+ * data is one call of deflate_bytes(). choose_filter() calls it for parts of
+ * its sample, and deflate_skip() for the parts between them. */
 
+static void deflate_begin(bit_writer *w, encoder_tables *t, uint8_t *out) {
+  w->out = out;
+  w->at = 0;
+  w->bits = 0;
+  w->count = 0;
   memset(t->head, 0, sizeof(t->head));
+  put_bits(w, 1, 1);     /* the last block */
+  put_bits(w, 1, 2);     /* fixed Huffman codes */
+}
 
-  w.out[w.at++] = 0x78;   /* deflate, 32K window */
-  w.out[w.at++] = 0x01;   /* no dictionary; makes the two bytes a multiple of 31 */
-  put_bits(&w, 1, 1);     /* the last block */
-  put_bits(&w, 1, 2);     /* fixed Huffman codes */
+/* Write the bytes `from` to `to - 1` of `data`. A byte costs at most 9 bits.
+ * Matches come from all the bytes that deflate_bytes() and deflate_skip()
+ * have been given since deflate_begin(), which are the ones before `from`. */
+static void deflate_bytes(bit_writer *w, encoder_tables *t, const uint8_t *data,
+                          uint32_t from, uint32_t to) {
+  const code_tables *codes = &t->codes;
+  /* The positions before `hashable` have four bytes to hash. */
+  uint32_t hashable = to - from >= MIN_MATCH ? to - (MIN_MATCH - 1) : from;
+  uint32_t pos = from;
 
-  while (pos < len) {
+  while (pos < to) {
     uint32_t best_len = 0, best_dist = 0;
 
-    if (len - pos >= MIN_MATCH) {
-      uint32_t limit = len - pos < MAX_MATCH ? len - pos : MAX_MATCH;
-      uint32_t cand = t->head[hash3(data + pos)];
-      for (int chain = 0; cand != 0 && chain < MAX_CHAIN; chain++) {
+    if (pos < hashable) {
+      uint32_t limit = to - pos < MAX_MATCH ? to - pos : MAX_MATCH;
+      uint32_t cand = t->head[hash4(data + pos)];
+      for (int chain = 0; cand != 0 && chain < PNG_MAX_CHAIN; chain++) {
         uint32_t at = cand - 1;
         uint32_t dist = pos - at;
-        uint32_t n = 0;
         if (dist > WINDOW_SIZE) break;
         /* Only a longer match counts, and one must agree at best_len, so
          * that byte is looked at first: most candidates end there. */
         if (data[at + best_len] == data[pos + best_len]) {
-          while (n < limit && data[at + n] == data[pos + n]) n++;
+          uint32_t n = match_length(data + at, data + pos, limit);
           if (n > best_len) {
             best_len = n;
             best_dist = dist;
@@ -158,35 +273,62 @@ static size_t zlib_compress(const uint8_t *data, uint32_t len, match_tables *t, 
       }
     }
 
-    if (best_len >= MIN_MATCH && !(best_len == MIN_MATCH && best_dist > TOO_FAR)) {
-      put_match(&w, best_len, best_dist);
-      for (uint32_t i = 0; i < best_len; i++) {
-        if (len - (pos + i) >= MIN_MATCH) remember(t, data, pos + i);
-      }
+    /* A match of four bytes costs at most 25 bits, and four literals 32. */
+    if (best_len >= MIN_MATCH) {
+      uint32_t stop = pos + best_len < hashable ? pos + best_len : hashable;
+      put_match(w, codes, best_len, best_dist);
+      for (uint32_t i = pos; i < stop; i++) remember(t, data, i);
       pos += best_len;
     }
     else {
-      put_symbol(&w, data[pos]);
-      if (len - pos >= MIN_MATCH) remember(t, data, pos);
+      put_literal(w, codes, data[pos]);
+      if (pos < hashable) remember(t, data, pos);
       pos++;
     }
   }
-  put_symbol(&w, 256);                    /* end of block */
-  if (w.count > 0) put_bits(&w, 0, 8 - w.count);
+}
 
-  if (w.at + 4 > stored_size(len)) {
+/* End the block, and return the bytes written since deflate_begin(). */
+static size_t deflate_end(bit_writer *w, const encoder_tables *t) {
+  put_literal(w, &t->codes, 256);
+  flush_bits(w);
+  return w->at;
+}
+
+/* The bytes of a zlib stream that holds `len` bytes in stored blocks: the
+ * header, five bytes for each block of up to 65535 bytes, and the checksum. */
+static size_t stored_size(uint32_t len) {
+  return 2 + 5 * (((size_t)len + 65534) / 65535) + len + 4;
+}
+
+/* Write `data` (at least one byte) as one zlib stream (RFC 1950) and return
+ * its size. The stream holds one deflate block with the fixed codes, or, when
+ * that would be larger, as it is for noise, stored blocks. So the stream is
+ * never more than len + len / 8 + 16 bytes. */
+static size_t zlib_compress(const uint8_t *data, uint32_t len, encoder_tables *t, uint8_t *out) {
+  bit_writer w;
+  uint32_t s1 = 1, s2 = 0;
+  size_t at = 2;
+
+  out[0] = 0x78;   /* deflate, 32K window */
+  out[1] = 0x01;   /* no dictionary; makes the two bytes a multiple of 31 */
+  deflate_begin(&w, t, out + at);
+  deflate_bytes(&w, t, data, 0, len);
+  at += deflate_end(&w, t);
+
+  if (at + 4 > stored_size(len)) {
     /* The bytes as they are. Block type 0: a last-block flag, the length and
      * its complement, lowest byte first. */
-    w.at = 2;
-    for (pos = 0; pos < len; ) {
+    at = 2;
+    for (uint32_t pos = 0; pos < len; ) {
       uint32_t n = len - pos > 65535 ? 65535 : len - pos;
-      w.out[w.at++] = pos + n == len ? 1 : 0;
-      w.out[w.at++] = (uint8_t)n;
-      w.out[w.at++] = (uint8_t)(n >> 8);
-      w.out[w.at++] = (uint8_t)~n;
-      w.out[w.at++] = (uint8_t)(~n >> 8);
-      memcpy(w.out + w.at, data + pos, n);
-      w.at += n;
+      out[at++] = pos + n == len ? 1 : 0;
+      out[at++] = (uint8_t)n;
+      out[at++] = (uint8_t)(n >> 8);
+      out[at++] = (uint8_t)~n;
+      out[at++] = (uint8_t)(~n >> 8);
+      memcpy(out + at, data + pos, n);
+      at += n;
       pos += n;
     }
   }
@@ -198,27 +340,14 @@ static size_t zlib_compress(const uint8_t *data, uint32_t len, match_tables *t, 
     s1 %= 65521;
     s2 %= 65521;
   }
-  w.out[w.at++] = (uint8_t)(s2 >> 8);
-  w.out[w.at++] = (uint8_t)s2;
-  w.out[w.at++] = (uint8_t)(s1 >> 8);
-  w.out[w.at++] = (uint8_t)s1;
-  return w.at;
+  out[at++] = (uint8_t)(s2 >> 8);
+  out[at++] = (uint8_t)s2;
+  out[at++] = (uint8_t)(s1 >> 8);
+  out[at++] = (uint8_t)s1;
+  return at;
 }
 
 /* ---- PNG ---- */
-
-static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
-  static uint32_t table[256];
-  if (table[1] == 0) {
-    for (uint32_t n = 0; n < 256; n++) {
-      uint32_t c = n;
-      for (int k = 0; k < 8; k++) c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-      table[n] = c;
-    }
-  }
-  for (size_t i = 0; i < len; i++) crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
-  return crc;
-}
 
 static void put_be32(uint8_t *p, uint32_t v) {
   p[0] = (uint8_t)(v >> 24);
@@ -230,14 +359,19 @@ static void put_be32(uint8_t *p, uint32_t v) {
 /* Finish the chunk whose 8-byte header starts at `chunk` and whose data is
  * the `len` bytes after it: the length, the type and the CRC. Returns the
  * chunk's size. */
-static size_t close_chunk(uint8_t *chunk, const char type[4], uint32_t len) {
+static size_t close_chunk(const encoder_tables *t, uint8_t *chunk, const char type[4],
+                          uint32_t len) {
+  uint32_t crc = 0xFFFFFFFFu;
   put_be32(chunk, len);
   memcpy(chunk + 4, type, 4);
-  put_be32(chunk + 8 + len, ~crc32_update(0xFFFFFFFFu, chunk + 4, (size_t)len + 4));
+  for (size_t i = 4; i < (size_t)len + 8; i++) {
+    crc = t->crc[(crc ^ chunk[i]) & 0xFFu] ^ (crc >> 8);
+  }
+  put_be32(chunk + 8 + len, ~crc);
   return (size_t)len + 12;
 }
 
-static uint8_t paeth(int a, int b, int c) {
+static inline uint8_t paeth(int a, int b, int c) {
   int p = a + b - c;
   int pa = p > a ? p - a : a - p;
   int pb = p > b ? p - b : b - p;
@@ -245,35 +379,177 @@ static uint8_t paeth(int a, int b, int c) {
   return (uint8_t)(pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
 }
 
-/* Filter one row with filter `type` (PNG, 9.2) into `out`, and return the
- * sum of the results read as signed bytes: the usual measure of how well
- * the row will compress. `up` is the row above, or NULL for the first row. */
-static uint32_t filter_row(int type, const uint8_t *row, const uint8_t *up,
-                           size_t row_bytes, size_t bpp, uint8_t *out) {
-  uint32_t sum = 0;
-  for (size_t i = 0; i < row_bytes; i++) {
-    int a = i >= bpp ? row[i - bpp] : 0;         /* left */
-    int b = up ? up[i] : 0;                      /* above */
-    int c = (up && i >= bpp) ? up[i - bpp] : 0;  /* above left */
-    int predicted;
-    uint8_t v;
-    switch (type) {
-      case 1:  predicted = a; break;             /* Sub */
-      case 2:  predicted = b; break;             /* Up */
-      case 3:  predicted = (a + b) / 2; break;   /* Average */
-      case 4:  predicted = paeth(a, b, c); break;
-      default: predicted = 0; break;             /* None */
-    }
-    v = (uint8_t)(row[i] - predicted);
-    out[i] = v;
-    sum += v < 128 ? v : 256u - v;
+/* The filters the encoder uses (PNG, 9.2). Average, type 3, is not one of
+ * them: on no picture that was measured did it give the smallest file. */
+enum { FILTER_NONE = 0, FILTER_SUB = 1, FILTER_UP = 2, FILTER_PAETH = 4 };
+
+/* Filter one row of `n` bytes into `out`. `up` is the row above, or NULL for
+ * the first row, whose row above counts as zeros; a pixel has `bpp` bytes. */
+static void filter_row(int type, const uint8_t *row, const uint8_t *up,
+                       size_t n, size_t bpp, uint8_t *out) {
+  size_t i;
+  if (type == FILTER_UP && up) {
+    for (i = 0; i < n; i++) out[i] = (uint8_t)(row[i] - up[i]);
   }
-  return sum;
+  else if (type == FILTER_PAETH && up) {
+    /* Left of the first pixel are zeros, and then Paeth predicts the byte above. */
+    for (i = 0; i < bpp; i++) out[i] = (uint8_t)(row[i] - up[i]);
+    for (; i < n; i++) out[i] = (uint8_t)(row[i] - paeth(row[i - bpp], up[i], up[i - bpp]));
+  }
+  else if (type == FILTER_SUB || type == FILTER_PAETH) {
+    /* With zeros above, Paeth predicts the byte to the left, as Sub does. */
+    for (i = 0; i < bpp; i++) out[i] = row[i];
+    for (; i < n; i++) out[i] = (uint8_t)(row[i] - row[i - bpp]);
+  }
+  else {
+    /* None, and Up below a row of zeros. */
+    memcpy(out, row, n);
+  }
+}
+
+/* Filter the rows `first` to `first + count - 1` of an image whose filter is
+ * `type`, each after its filter byte, and return the bytes written.
+ *
+ * The first row of the image has no row above, so Up would leave it as it
+ * is. It gets Sub instead: where the rows are like the rows above them, the
+ * pixels are mostly like the pixels to their left too. (Paeth is Sub there
+ * by itself.) */
+static size_t filter_rows(int type, const uint8_t *pixels, uint32_t first, uint32_t count,
+                          size_t row_bytes, size_t bpp, uint8_t *out) {
+  for (uint32_t y = first; y < first + count; y++) {
+    const uint8_t *row = pixels + (size_t)y * row_bytes;
+    int row_type = y == 0 && type == FILTER_UP ? FILTER_SUB : type;
+    *out++ = (uint8_t)row_type;
+    filter_row(row_type, row, y > 0 ? row - row_bytes : NULL, row_bytes, bpp, out);
+    out += row_bytes;
+  }
+  return (size_t)count * (row_bytes + 1);
+}
+
+/* ---- the filter of an image ---- */
+
+/* The image gets one filter: the one with which a sample of its rows
+ * compresses best.
+ *
+ * One filter for the whole image, and not one for each row by the smallest
+ * sum of absolute values, which is the usual rule: that rule suits an
+ * encoder that builds Huffman codes, where small values get short codes.
+ * With the fixed codes a byte costs 8 or 9 bits whatever it is, and only the
+ * matches make a file smaller, so what counts is how well the filtered rows
+ * repeat. Which filter that is depends on the picture, and the matcher is
+ * the measure of it. */
+
+/* The sample has at least this many bytes of filtered rows, and an image
+ * that has fewer than four times as many is its own sample. */
+#define PNG_SAMPLE_LEAST 8192u
+/* Otherwise the sample is one row in this many, */
+#define PNG_SAMPLE_ONE_IN 16u
+/* in this many bands of rows spread over the picture. Several, so that a
+ * band in a part unlike the rest, a black bar across a gradient, does not
+ * decide alone. */
+#define PNG_SAMPLE_BANDS 8u
+/* The matcher is given this many bytes of the rows above a band, which are
+ * not counted: the matches of a row come from the rows before it, and a
+ * band that starts with nothing to match says too little about a picture
+ * of few colours, whose filter is None. */
+#define PNG_SAMPLE_BEFORE 8192u
+/* A filter takes the place of an earlier candidate if its size is smaller
+ * by more than one part in this many. */
+#define PNG_SAMPLE_MARGIN 64u
+
+/* In this order: of two that are equal, or nearly, the earlier is taken.
+ * None is last, because it is the one that can be many times worse than the
+ * others for the rows the sample did not see, as it is for a gradient. */
+static const int filter_candidates[4] = { FILTER_PAETH, FILTER_SUB, FILTER_UP, FILTER_NONE };
+
+#ifndef PNG_FILTER
+/* Take the bytes `from` to `to - 1` of `data` as seen, without writing
+ * them: later matches may come from them. */
+static void deflate_skip(encoder_tables *t, const uint8_t *data, uint32_t from, uint32_t to) {
+  uint32_t hashable = to - from >= MIN_MATCH ? to - (MIN_MATCH - 1) : from;
+  for (uint32_t pos = from; pos < hashable; pos++) remember(t, data, pos);
+}
+
+/* For each candidate, an estimate of the bits the image compresses to: the
+ * exact number if the sample is the whole image. `raw` has room for the
+ * filtered image and `out` for its deflate block. */
+static void sample_sizes(const uint8_t *pixels, uint32_t height, size_t row_bytes, size_t bpp,
+                         encoder_tables *tables, uint8_t *raw, uint8_t *out, uint64_t sizes[4]) {
+  size_t line = row_bytes + 1;
+  uint32_t bands = PNG_SAMPLE_BANDS;
+  uint32_t before = (uint32_t)((PNG_SAMPLE_BEFORE + line - 1) / line);
+  uint32_t rows = height / PNG_SAMPLE_ONE_IN;
+  uint32_t least = (uint32_t)((PNG_SAMPLE_LEAST + line - 1) / line);
+  uint32_t span;
+
+  if (rows < least) rows = least;
+  if (rows < bands) bands = rows;
+  rows = (rows + bands - 1) / bands;          /* in a band */
+  span = height / bands;                      /* the rows a band stands for */
+
+  for (int k = 0; k < 4; k++) {
+    bit_writer w;
+    uint32_t at;            /* bytes of `raw` filled */
+    uint32_t next = rows;   /* the first row after the band before */
+    uint64_t top;
+
+    deflate_begin(&w, tables, out);
+    if (rows * 4 > span) {
+      /* More than a quarter of the rows would be in the sample. */
+      at = (uint32_t)filter_rows(filter_candidates[k], pixels, 0, height, row_bytes, bpp, raw);
+      deflate_bytes(&w, tables, raw, 0, at);
+      sizes[k] = (uint64_t)deflate_end(&w, tables) * 8;
+      continue;
+    }
+
+    /* The first rows, which have nothing above to match: they are counted
+     * once. They cost more than other rows, and how much more depends on
+     * the filter. */
+    at = (uint32_t)filter_rows(filter_candidates[k], pixels, 0, rows, row_bytes, bpp, raw);
+    deflate_bytes(&w, tables, raw, 0, at);
+    top = (uint64_t)w.at * 8 + (uint64_t)w.count;
+
+    /* The bands, each in the middle of its span: they stand for the rest. */
+    for (uint32_t b = 0; b < bands; b++) {
+      uint32_t first = b * span + (span - rows) / 2;
+      uint32_t lead = first - next < before ? first - next : before;
+      uint32_t start;
+      at += (uint32_t)filter_rows(filter_candidates[k], pixels, first - lead, lead + rows,
+                                  row_bytes, bpp, raw + at);
+      start = at - (uint32_t)(rows * line);
+      deflate_skip(tables, raw, start - (uint32_t)(lead * line), start);
+      deflate_bytes(&w, tables, raw, start, at);
+      next = first + rows;
+    }
+    sizes[k] = top + ((uint64_t)w.at * 8 + (uint64_t)w.count - top) * (height - rows) / (bands * rows);
+  }
+}
+#endif
+
+/* The filter of the image: None, Sub, Up or Paeth. */
+static int choose_filter(const uint8_t *pixels, uint32_t height, size_t row_bytes, size_t bpp,
+                         encoder_tables *tables, uint8_t *raw, uint8_t *out) {
+#ifdef PNG_FILTER
+#if PNG_FILTER != 0 && PNG_FILTER != 1 && PNG_FILTER != 2 && PNG_FILTER != 4
+#error "PNG_FILTER must be 0 (None), 1 (Sub), 2 (Up) or 4 (Paeth)"
+#endif
+  /* For measuring one filter (tools/bench_png.c). */
+  (void)pixels; (void)height; (void)row_bytes; (void)bpp; (void)tables; (void)raw; (void)out;
+  return PNG_FILTER;
+#else
+  uint64_t sizes[4];
+  int best = 0;
+  sample_sizes(pixels, height, row_bytes, bpp, tables, raw, out, sizes);
+  for (int k = 1; k < 4; k++) {
+    if (sizes[k] + sizes[best] / PNG_SAMPLE_MARGIN < sizes[best]) best = k;
+  }
+  return filter_candidates[best];
+#endif
 }
 
 size_t png_work_size(size_t height, size_t row_bytes) {
-  /* The filtered rows (one filter byte each), a scratch row, the tables. */
-  return height * (row_bytes + 1) + row_bytes + sizeof(match_tables) + sizeof(uint32_t);
+  /* The tables and the filtered rows (one filter byte each). */
+  return sizeof(encoder_tables) + height * (row_bytes + 1);
 }
 
 size_t png_encode_bound(size_t height, size_t row_bytes) {
@@ -286,29 +562,16 @@ size_t png_encode(const uint8_t *pixels, uint32_t width, uint32_t height,
                   uint32_t channels, uint8_t *work, uint8_t *out) {
   static const uint8_t signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
   size_t row_bytes = (size_t)width * channels;
-  size_t raw_len = (size_t)height * (row_bytes + 1);
+  size_t raw_len;
   /* The tables first, where the work area is aligned for them. */
-  match_tables *tables = (match_tables *)work;
-  uint8_t *raw = work + sizeof(match_tables);
-  uint8_t *scratch = raw + raw_len;
+  encoder_tables *tables = (encoder_tables *)work;
+  uint8_t *raw = work + sizeof(encoder_tables);
   size_t at = 0;
   uint8_t *chunk;
   size_t zlen;
+  int filter;
 
-  /* Filter each row with the filter whose result has the smallest sum. */
-  for (uint32_t y = 0; y < height; y++) {
-    const uint8_t *row = pixels + (size_t)y * row_bytes;
-    const uint8_t *up = y > 0 ? row - row_bytes : NULL;
-    uint8_t *dst = raw + (size_t)y * (row_bytes + 1);
-    int best = 0;
-    uint32_t best_sum = UINT32_MAX;
-    for (int type = 0; type < 5; type++) {
-      uint32_t sum = filter_row(type, row, up, row_bytes, channels, scratch);
-      if (sum < best_sum) { best_sum = sum; best = type; }
-    }
-    dst[0] = (uint8_t)best;
-    filter_row(best, row, up, row_bytes, channels, dst + 1);
-  }
+  make_tables(tables);
 
   memcpy(out, signature, 8);
   at = 8;
@@ -319,19 +582,25 @@ size_t png_encode(const uint8_t *pixels, uint32_t width, uint32_t height,
   chunk[16] = 8;                                 /* bits per sample */
   chunk[17] = channels == 3 ? 2 : 0;             /* truecolor, or grayscale */
   chunk[18] = 0;                                 /* deflate */
-  chunk[19] = 0;                                 /* the five filters above */
+  chunk[19] = 0;                                 /* the filters of PNG, 9.2 */
   chunk[20] = 0;                                 /* not interlaced */
-  at += close_chunk(chunk, "IHDR", 13);
+  at += close_chunk(tables, chunk, "IHDR", 13);
 
+  /* The sample is compressed into the room for the IDAT chunk, which the
+   * whole image's data then takes. */
   chunk = out + at;
+  filter = choose_filter(pixels, height, row_bytes, channels, tables, raw, chunk + 8);
+  raw_len = filter_rows(filter, pixels, 0, height, row_bytes, channels, raw);
   zlen = zlib_compress(raw, (uint32_t)raw_len, tables, chunk + 8);
-  at += close_chunk(chunk, "IDAT", (uint32_t)zlen);
+  at += close_chunk(tables, chunk, "IDAT", (uint32_t)zlen);
 
-  at += close_chunk(out + at, "IEND", 0);
+  at += close_chunk(tables, out + at, "IEND", 0);
   return at;
 }
 
 /* ---- Ruby ---- */
+
+#ifndef PNG_ENCODER_ONLY
 
 /* The filtered image must fit one IDAT chunk and the matcher's 32-bit
  * positions, with room to spare. */
@@ -417,3 +686,5 @@ fail:
   }
   return mrb_nil_value();   /* not reached */
 }
+
+#endif /* PNG_ENCODER_ONLY */
