@@ -411,14 +411,15 @@ static void pass_push(gpu_img_pass *pass, long height, long width, uint32_t cval
   pass->push[3] = 0;
 }
 
-/* The flags with GPU_IMG_FILTER_LOOP when a pass of `taps` weights is a
- * loop rather than unrolled (see gpu_image_core.h). The loop takes each tap
- * through tap(), which tests the weight itself, so it drops the mask. */
-static uint32_t loop_flags(uint32_t flags, long taps, long mode) {
+/* The flags with GPU_IMG_FILTER_LOOP when a pass of `taps` weights, in one
+ * row or one column (`line`) or not, is a loop rather than unrolled (see
+ * gpu_image_core.h). The loop takes each tap through tap(), which tests the
+ * weight itself, so it drops the mask. */
+static uint32_t loop_flags(uint32_t flags, long taps, int line, long mode) {
   if (flags & GPU_IMG_FILTER_COPY) return flags;
   if (taps > GPU_IMG_UNROLL_TAPS ||
       (flags & (GPU_IMG_FILTER_GENERAL_Y | GPU_IMG_FILTER_GENERAL_X)) != 0 ||
-      (mode == GPU_IMG_MODE_CONSTANT && taps >= GPU_IMG_LOOP_CHUNK && GPU_IMG_CONSTANT_LOOP)) {
+      (mode == GPU_IMG_MODE_CONSTANT && line && taps >= GPU_IMG_LOOP_CHUNK && GPU_IMG_CONSTANT_LOOP)) {
     flags = (flags | GPU_IMG_FILTER_LOOP) & ~GPU_IMG_FILTER_MASK;
   }
   return flags;
@@ -437,7 +438,7 @@ static void filter_y_pass(gpu_img_pass *pass, long height, long width, long kh, 
   long rows;
   if (needs_general(height, kh, left_y, mode)) flags |= GPU_IMG_FILTER_GENERAL_Y;
   if (needs_general(width, kw, left_x, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
-  flags = loop_flags(flags, kh * kw, mode);
+  flags = loop_flags(flags, kh * kw, kw == 1, mode);
   if (flags & GPU_IMG_FILTER_COPY) rows = GPU_IMG_COPY_ROWS;
   else if (flags & GPU_IMG_FILTER_LOOP) rows = 1;
   else if (kw == 1) rows = tests_weights(flags) ? GPU_IMG_FILTER_SKIP_ROWS : GPU_IMG_FILTER_Y_ROWS;
@@ -468,7 +469,7 @@ static void filter_x_pass(gpu_img_pass *pass, long height, long width, long k, l
                           long mode, uint32_t flags, uint32_t cval, const uint32_t *mask) {
   long cols;
   if (needs_general(width, k, left, mode)) flags |= GPU_IMG_FILTER_GENERAL_X;
-  flags = loop_flags(flags, k, mode);
+  flags = loop_flags(flags, k, 1, mode);
   if (flags & GPU_IMG_FILTER_LOOP) cols = 1;
   else cols = tests_weights(flags) ? GPU_IMG_FILTER_SKIP_ROWS : GPU_IMG_FILTER_X_COLS;
 

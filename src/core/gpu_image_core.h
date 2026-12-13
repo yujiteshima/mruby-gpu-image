@@ -184,13 +184,15 @@ enum {
 /* A pass is LOOP, rather than unrolled, when its kernel has more than
  * GPU_IMG_UNROLL_TAPS weights, or when unrolled it would need more
  * registers than 4 threads of V3D have: a kernel larger than the image
- * (GENERAL), and mode constant with GPU_IMG_LOOP_CHUNK taps or more, unless
- * GPU_IMG_CONSTANT_LOOP is 0. V3D's compiler rolls up the loops of a shader
- * that does not fit, and then each tap waits for its read (README.md,
- * "Design"). A kernel whose weights the shader must test (SKIP without
- * MASK: a GPU::SFloat kernel) stays unrolled, with fewer pixels an
- * invocation: as a loop, the 8 taps of a chunk of a kernel of more than
- * one column did not fit either. */
+ * (GENERAL), and mode constant with GPU_IMG_LOOP_CHUNK taps or more in one
+ * row or one column, unless GPU_IMG_CONSTANT_LOOP is 0. V3D's compiler
+ * rolls up the loops of a shader that does not fit, and then each tap
+ * waits for its read (README.md, "Design"). A kernel of more rows and
+ * columns stays unrolled in mode constant: in a loop, each tap divides to
+ * find its row and column. So does a kernel whose weights the shader must
+ * test (SKIP without MASK: a GPU::SFloat kernel), with fewer pixels an
+ * invocation: as a loop, the 8 taps of a chunk of a kernel of more than one
+ * column did not fit either. */
 #ifndef GPU_IMG_CONSTANT_LOOP
 #define GPU_IMG_CONSTANT_LOOP 1
 #endif
