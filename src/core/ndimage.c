@@ -39,6 +39,15 @@ static uint32_t bits_of(float f) {
   return bits;
 }
 
+/* v as a message prints it: a NaN without its sign bit, so that every NaN
+ * prints as "nan". Ruby shows a NaN without a sign, but %g shows the bit
+ * with glibc ("-nan"), and a NaN may have it: 0.0 / 0.0 does on x86-64 in
+ * C, and so in the form for Spinel, where mruby's 0.0 / 0.0 is NAN.
+ * colormap.c has the same function. */
+static double shown(double v) {
+  return isnan(v) ? fabs(v) : v;
+}
+
 /* v rounded to float32 as an IEEE conversion rounds: to the nearest, and to
  * infinity only from halfway past FLT_MAX. (In C, converting a value beyond
  * FLT_MAX is undefined.) */
@@ -244,13 +253,13 @@ long gpu_img_gaussian_axis(double sigma, long order, double truncate, long radiu
                            long *radius_out) {
   double lw;
   if (!isfinite(sigma) || sigma < 0.0) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "sigma must be a finite number, 0 or more, got %g", sigma);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "sigma must be a finite number, 0 or more, got %g", shown(sigma));
   }
   if (order < 0 || order > GPU_IMG_MAX_ORDER) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "order must be 0 to %ld, got %ld", GPU_IMG_MAX_ORDER, order);
   }
   if (!isfinite(truncate)) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "truncate must be a finite number, got %g", truncate);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "truncate must be a finite number, got %g", shown(truncate));
   }
   if (radius < -1 || radius > GPU_IMG_MAX_RADIUS) {
     return gpu_core_fail(GPU_CORE_ARGUMENT, "radius must be 0 to %ld, got %ld", GPU_IMG_MAX_RADIUS, radius);
@@ -573,7 +582,7 @@ long gpu_img_correlate_pass(long height, long width, long kh, long kw, long orig
 long gpu_img_zoom_extent(long n, double zoom, long *out) {
   double r;
   if (!isfinite(zoom) || zoom < 0.0) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom must be a finite number, 0 or more, got %g", zoom);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom must be a finite number, 0 or more, got %g", shown(zoom));
   }
   r = round_half_even((double)n * zoom);
   if (r > (double)INT32_MAX) {

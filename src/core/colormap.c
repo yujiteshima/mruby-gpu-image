@@ -369,11 +369,17 @@ static long count_check(const gpu_core_buffer *values) {
   return 0;
 }
 
+/* v as a message prints it: a NaN without its sign bit, which %g shows with
+ * glibc ("-nan") and Ruby never shows. As in ndimage.c. */
+static double shown(double v) {
+  return isnan(v) ? fabs(v) : v;
+}
+
 /* The values are float32, so a limit no float32 can hold is a mistake. The
  * binding checks this first, to print the number its own way. */
 static long limit_check(const char *name, double v) {
   if (!isfinite(v) || fabs(v) > (double)FLT_MAX) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "%s must be a finite float32 value, got %g", name, v);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "%s must be a finite float32 value, got %g", name, shown(v));
   }
   return 0;
 }
