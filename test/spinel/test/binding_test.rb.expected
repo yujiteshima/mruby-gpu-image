@@ -1,0 +1,39 @@
+== the version of gpu_image_core.h
+true
+0
+true
+== the colormaps
+5
+viridis
+gray
+== the modes
+true
+true
+true
+true
+== a failure is recorded, and GPU.raise_last raises it
+-1
+true
+GPU::ShapeError: the image must be two-dimensional, [height, width], got shape [2, 2, 2]
+-1
+ArgumentError: zoom: unknown mode "sideways" (the modes are reflect, constant, nearest, mirror, wrap, grid-mirror, grid-constant and grid-wrap)
+== PNG into an IO::Buffer
+true
+true
+true
+-1
+true
+== a result is an array with its own buffer, and a copy has none
+GPU::UInt8
+[4, 4, 3]
+true
+TypeError: GPU::UInt8 already has a buffer
+TypeError: expected a GPU buffer (GPU::NArray), got GPU::UInt8
+TypeError: the image must be a GPU::UInt8, got GPU::UInt8
+GPU::SFloat
+== a keyword that is not given is not nil
+false
+TypeError: zoom: order must be an Integer, got NilClass
+TypeError: gaussian_filter: order must be an Integer, got NilClass
+== the finalizer releases the results
+arrays alive after 100 were dropped, beyond those before: 0
