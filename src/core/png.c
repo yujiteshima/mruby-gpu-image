@@ -613,7 +613,10 @@ typedef struct {
   size_t row_bytes;
 } png_shape;
 
-/* Check `image`, and find its shape. 0 or -1. */
+/* Check `image`, and find its shape. 0 or -1. Each failure returns -1
+ * here, not img_shape_fail()'s value: that function is in another file, and
+ * GCC, which cannot see that it returns -1, warned that the callers might
+ * read `s` unset. */
 static long shape_of(const gpu_core_buffer *image, png_shape *s) {
   static const char expected[] =
     "[height, width] (gray) or [height, width, 3] (RGB), with no extent of 0";
@@ -622,14 +625,23 @@ static long shape_of(const gpu_core_buffer *image, png_shape *s) {
 
   if (img_array_check(image, GPU_CORE_DTYPE_UINT8, "the image") < 0) return -1;
   ndim = gpu_core_buffer_ndim(image);
-  if (ndim == 2) s->channels = 1;
-  else if (ndim == 3 && gpu_core_buffer_dim(image, 2) == 3) s->channels = 3;
-  else return img_shape_fail(image, "the image", expected);
+  if (ndim == 2) {
+    s->channels = 1;
+  } else if (ndim == 3 && gpu_core_buffer_dim(image, 2) == 3) {
+    s->channels = 3;
+  } else {
+    img_shape_fail(image, "the image", expected);
+    return -1;
+  }
   height = (uint64_t)gpu_core_buffer_dim(image, 0);
   width = (uint64_t)gpu_core_buffer_dim(image, 1);
-  if (height == 0 || width == 0) return img_shape_fail(image, "the image", expected);
+  if (height == 0 || width == 0) {
+    img_shape_fail(image, "the image", expected);
+    return -1;
+  }
   if (height > MAX_RAW_BYTES / (width * s->channels + 1)) {
-    return img_shape_fail(image, "the image", "at most 1 GiB of pixels");
+    img_shape_fail(image, "the image", "at most 1 GiB of pixels");
+    return -1;
   }
   s->height = (uint32_t)height;
   s->width = (uint32_t)width;
