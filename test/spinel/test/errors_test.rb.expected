@@ -50,6 +50,7 @@ sigma of three: ArgumentError: gaussian_filter: sigma must be one value, or an A
 sigma -1: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got -1
 sigma NaN: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got nan
 sigma -NaN: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got nan
+weight NaN: ArgumentError: gaussian_filter: sigma 1e-10 and order 32 give a weight of nan, which does not fit in float32
 order 1.5: TypeError: gaussian_filter: order must be an Integer, got Float
 order nil: TypeError: gaussian_filter: order must be an Integer, got NilClass
 order 2**64: TypeError: gaussian_filter: order must be an Integer, got Integer

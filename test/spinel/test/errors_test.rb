@@ -76,10 +76,14 @@ try("sigma 2**64") { GPU::Image.gaussian_filter(img, big) }
 try("sigma of three") { GPU::Image.gaussian_filter(img, [1, 2, 3]) }
 try("sigma -1") { GPU::Image.gaussian_filter(img, -1) }
 try("sigma NaN") { GPU::Image.gaussian_filter(img, 0.0 / 0.0) }
-# The sign bit: mruby's 0.0 / 0.0 is NAN, without it, and C's has it on
-# x86-64, so each form gets one NaN of each sign here. The core prints both
-# as nan.
+# A NaN may have its sign bit set, which %g prints as -nan with glibc; the
+# core prints every NaN as nan. Spinel's 0.0 / 0.0 has the bit on x86-64.
+# mruby makes both of these the positive NaN: 4.0.0's word boxing makes
+# every NaN positive, and 3.4.0's -@ is 0 - self.
 try("sigma -NaN") { GPU::Image.gaussian_filter(img, -(0.0 / 0.0)) }
+# A weight that the core computes as NaN, from 0 * inf: on x86-64 it has
+# the bit, in both forms.
+try("weight NaN") { GPU::Image.gaussian_filter(img, 1.0e-10, order: 32, radius: 1) }
 try("order 1.5") { GPU::Image.gaussian_filter(img, 1.0, order: 1.5) }
 try("order nil") { GPU::Image.gaussian_filter(img, 1.0, order: nil) }
 try("order 2**64") { GPU::Image.gaussian_filter(img, 1.0, order: big) }
