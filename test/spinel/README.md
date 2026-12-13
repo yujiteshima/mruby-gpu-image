@@ -131,6 +131,25 @@ cd ~/packs/png_test && make && cd - && ~/packs/png_test/png_test
 Git ignores `bin/`, `build/` and `.cache/` here. Never commit a pack: it
 holds the paths of the machine that made it.
 
+## With AddressSanitizer
+
+Build a pack with the sanitizer added to the flags of its Makefile. Spinel's
+runtime reads the byte before every String, where a String it made has a
+header and a C literal has none (`sp_str_has_hdr` in `lib/sp_alloc.h`), and
+ASan stops at that read at the first exception. So leave the runtime's files
+out of the instrumentation, and keep the program, the core and the cores of
+mruby-gpu-runtime and mruby-gpu-narray in it:
+
+```sh
+printf 'src:lib/*\n' > ~/packs/asan-ignore.txt
+make -C ~/packs/errors_test \
+  CFLAGS="<CFLAGS of its Makefile> -g -fsanitize=address -mllvm -asan-stack=0 -fsanitize-ignorelist=$HOME/packs/asan-ignore.txt" \
+  LIBS="<LIBS of its Makefile> -fsanitize=address"
+```
+
+All six programs print their `.expected` under it, with and without
+`GPU_CORE_GC_STRESS=1`, on macOS with Apple's clang.
+
 ## Rules for the programs
 
 - Print nothing that depends on the machine: device names, memory in bytes,
