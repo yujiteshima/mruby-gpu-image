@@ -56,6 +56,10 @@ const bool COPYING = (FLAGS & COPY) != 0u;
 const bool GENERAL_ROWS = (FLAGS & GENERAL_Y) != 0u;
 const bool GENERAL_COLUMNS = (FLAGS & GENERAL_X) != 0u;
 const bool LOOPED = (FLAGS & LOOP) != 0u;
+// In mode constant, a 2-D unrolled pass splits workgroups whose taps all
+// lie inside the image (unrolled, with no fold, edge test or select) from
+// edge workgroups (a row loop with no division).
+const bool SPLIT_CONSTANT = (MODE == CONSTANT) && (KW > 1) && !LOOPED && !COPYING;
 // A kernel of one column that sits on the pixel's column reads the pixel's
 // own column, which is inside the image: mode constant need not test it.
 const bool OWN_COLUMN = KW == 1 && LEFT_X == 0;
@@ -87,12 +91,74 @@ void add_to(inout float acc, int r, int j, int kx, float v) {
     }
 }
 
-// LOOP: tap t of the kernel, in its row-major order, for the one pixel of
-// the invocation.
+// LOOP for KW == 1: tap t of the column kernel for the one pixel of the
+// invocation.
 void take(int t, int y0, int xc) {
-    int ky = t / KW;
-    int kx = t - ky * KW;
-    acc0 += tap(t, pixel(y0 + ky - LEFT_Y, xc + kx - LEFT_X));
+    acc0 += tap(t, pixel(y0 + t - LEFT_Y, xc - LEFT_X));
+}
+
+// LOOP for KW > 1: one row of taps without dividing by KW. Rows of at most
+// 5 weights unroll straight across; wider rows take CHUNK_2D taps at a time.
+void take_row_interior(int row_off, int w_base) {
+    if (KW <= 5) {
+        [[unroll]] for (int kx = 0; kx < KW; kx++) {
+            acc0 += tap(w_base + kx, src[row_off + kx]);
+        }
+    } else {
+        [[dont_unroll]] for (int c = 0; c < KW / CHUNK_2D; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK_2D; i++) {
+                int kx = c * CHUNK_2D + i;
+                acc0 += tap(w_base + kx, src[row_off + kx]);
+            }
+        }
+        [[unroll]] for (int i = 0; i < KW % CHUNK_2D; i++) {
+            int kx = KW / CHUNK_2D * CHUNK_2D + i;
+            acc0 += tap(w_base + kx, src[row_off + kx]);
+        }
+    }
+}
+
+void take_row_edge_cval(int w_base, float cval) {
+    if (KW <= 5) {
+        [[unroll]] for (int kx = 0; kx < KW; kx++) {
+            acc0 += tap(w_base + kx, cval);
+        }
+    } else {
+        [[dont_unroll]] for (int c = 0; c < KW / CHUNK_2D; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK_2D; i++) {
+                acc0 += tap(w_base + c * CHUNK_2D + i, cval);
+            }
+        }
+        [[unroll]] for (int i = 0; i < KW % CHUNK_2D; i++) {
+            acc0 += tap(w_base + KW / CHUNK_2D * CHUNK_2D + i, cval);
+        }
+    }
+}
+
+void take_edge_tap(int row_off, int xc, int w_base, int kx) {
+    int sx = xc + kx - LEFT_X;
+    float v = src[row_off + fold(sx, pc.width, MODE, GENERAL_COLUMNS)];
+    if (MODE == CONSTANT) {
+        v = outside(sx, pc.width) ? uintBitsToFloat(pc.cval) : v;
+    }
+    acc0 += tap(w_base + kx, v);
+}
+
+void take_row_edge(int row_off, int xc, int w_base) {
+    if (KW <= 5) {
+        [[unroll]] for (int kx = 0; kx < KW; kx++) {
+            take_edge_tap(row_off, xc, w_base, kx);
+        }
+    } else {
+        [[dont_unroll]] for (int c = 0; c < KW / CHUNK_2D; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK_2D; i++) {
+                take_edge_tap(row_off, xc, w_base, c * CHUNK_2D + i);
+            }
+        }
+        [[unroll]] for (int i = 0; i < KW % CHUNK_2D; i++) {
+            take_edge_tap(row_off, xc, w_base, KW / CHUNK_2D * CHUNK_2D + i);
+        }
+    }
 }
 
 void add(int j, int kx, float v) {
@@ -104,6 +170,49 @@ void add(int j, int kx, float v) {
     add_to(acc5, 5, j, kx, v);
     add_to(acc6, 6, j, kx, v);
     add_to(acc7, 7, j, kx, v);
+}
+
+// SPLIT_CONSTANT edge path: one row of taps for all ROWS output pixels.
+float const_edge_pixel(int row_off, int xc, int kx) {
+    int sx = xc + kx - LEFT_X;
+    float v = src[row_off + clamp(sx, 0, pc.width - 1)];
+    return outside(sx, pc.width) ? uintBitsToFloat(pc.cval) : v;
+}
+
+void add_const_row_cval(int j, float cval) {
+    if (KW <= 5) {
+        [[unroll]] for (int kx = 0; kx < KW; kx++) {
+            add(j, kx, cval);
+        }
+    } else {
+        [[dont_unroll]] for (int c = 0; c < KW / CHUNK_2D; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK_2D; i++) {
+                add(j, c * CHUNK_2D + i, cval);
+            }
+        }
+        [[unroll]] for (int i = 0; i < KW % CHUNK_2D; i++) {
+            add(j, KW / CHUNK_2D * CHUNK_2D + i, cval);
+        }
+    }
+}
+
+void add_const_row_edge(int j, int row_off, int xc) {
+    if (KW <= 5) {
+        [[unroll]] for (int kx = 0; kx < KW; kx++) {
+            add(j, kx, const_edge_pixel(row_off, xc, kx));
+        }
+    } else {
+        [[dont_unroll]] for (int c = 0; c < KW / CHUNK_2D; c++) {
+            [[unroll]] for (int i = 0; i < CHUNK_2D; i++) {
+                int kx = c * CHUNK_2D + i;
+                add(j, kx, const_edge_pixel(row_off, xc, kx));
+            }
+        }
+        [[unroll]] for (int i = 0; i < KW % CHUNK_2D; i++) {
+            int kx = KW / CHUNK_2D * CHUNK_2D + i;
+            add(j, kx, const_edge_pixel(row_off, xc, kx));
+        }
+    }
 }
 
 // The copy: pixel r of the invocation's column, as it is. Rows past the
@@ -124,14 +233,17 @@ void store(int r, int x, int y0, float sum) {
 void main() {
     int x = int(gl_GlobalInvocationID.x);
     int y0 = int(gl_WorkGroupID.y) * ROWS;
-    // The invocations past the last column compute the last one, and store
-    // nothing: no invocation leaves early, so every branch stays uniform.
-    int xc = min(x, pc.width - 1);
+    // Uniform across all 64 lanes of the workgroup.
+    int x_wg = int(gl_WorkGroupID.x) * 64;
 
     // All the loads first, and then the stores: a load may not move past a
     // store, as the compiler cannot tell that src and dst are different
     // memory.
     if (COPYING) {
+        // The invocations past the last column compute the last one, and
+        // store nothing: no invocation leaves early, so every branch stays
+        // uniform.
+        int xc = min(x, pc.width - 1);
         load_to(acc0, 0, y0, xc);
         load_to(acc1, 1, y0, xc);
         load_to(acc2, 2, y0, xc);
@@ -141,16 +253,65 @@ void main() {
         load_to(acc6, 6, y0, xc);
         load_to(acc7, 7, y0, xc);
     } else if (LOOPED) {
-        // CHUNK taps at a time, then the rest.
-        [[dont_unroll]] for (int c = 0; c < TAPS / CHUNK; c++) {
-            [[unroll]] for (int i = 0; i < CHUNK; i++) {
-                take(c * CHUNK + i, y0, xc);
+        if (KW == 1) {
+            int xc = min(x, pc.width - 1);
+            // CHUNK taps at a time, then the rest.
+            [[dont_unroll]] for (int c = 0; c < TAPS / CHUNK; c++) {
+                [[unroll]] for (int i = 0; i < CHUNK; i++) {
+                    take(c * CHUNK + i, y0, xc);
+                }
+            }
+            [[unroll]] for (int i = 0; i < TAPS % CHUNK; i++) {
+                take(TAPS / CHUNK * CHUNK + i, y0, xc);
+            }
+        } else {
+            bool interior = !GENERAL_ROWS && !GENERAL_COLUMNS &&
+                            (y0 - LEFT_Y >= 0) && (y0 + KH - 1 - LEFT_Y < pc.height) &&
+                            (x_wg - LEFT_X >= 0) && (x_wg + 63 + KW - 1 - LEFT_X < pc.width);
+            if (interior) {
+                int base = (y0 - LEFT_Y) * pc.width + (x - LEFT_X);
+                [[dont_unroll]] for (int ky = 0; ky < KH; ky++) {
+                    take_row_interior(base + ky * pc.width, ky * KW);
+                }
+            } else {
+                int xc = min(x, pc.width - 1);
+                [[dont_unroll]] for (int ky = 0; ky < KH; ky++) {
+                    int sy = y0 + ky - LEFT_Y;
+                    int w_base = ky * KW;
+                    if (MODE == CONSTANT && outside(sy, pc.height)) {
+                        take_row_edge_cval(w_base, uintBitsToFloat(pc.cval));
+                    } else {
+                        int ry = MODE == CONSTANT ? sy : fold(sy, pc.height, MODE, GENERAL_ROWS);
+                        take_row_edge(ry * pc.width, xc, w_base);
+                    }
+                }
             }
         }
-        [[unroll]] for (int i = 0; i < TAPS % CHUNK; i++) {
-            take(TAPS / CHUNK * CHUNK + i, y0, xc);
+    } else if (SPLIT_CONSTANT) {
+        bool interior = !GENERAL_ROWS && !GENERAL_COLUMNS &&
+                        (y0 - LEFT_Y >= 0) && (y0 + KH + ROWS - 2 - LEFT_Y < pc.height) &&
+                        (x_wg - LEFT_X >= 0) && (x_wg + 63 + KW - 1 - LEFT_X < pc.width);
+        if (interior) {
+            int base = (y0 - LEFT_Y) * pc.width + (x - LEFT_X);
+            [[unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {
+                int row_off = base + j * pc.width;
+                [[unroll]] for (int kx = 0; kx < KW; kx++) {
+                    add(j, kx, src[row_off + kx]);
+                }
+            }
+        } else {
+            int xc = min(x, pc.width - 1);
+            [[dont_unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {
+                int sy = y0 + j - LEFT_Y;
+                if (outside(sy, pc.height)) {
+                    add_const_row_cval(j, uintBitsToFloat(pc.cval));
+                } else {
+                    add_const_row_edge(j, sy * pc.width, xc);
+                }
+            }
         }
     } else {
+        int xc = min(x, pc.width - 1);
         [[unroll]] for (int j = 0; j < KH + ROWS - 1; j++) {
             [[unroll]] for (int kx = 0; kx < KW; kx++) {
                 add(j, kx, pixel(y0 + j - LEFT_Y, xc + kx - LEFT_X));

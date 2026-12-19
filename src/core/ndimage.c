@@ -20,11 +20,16 @@
 #if GPU_IMG_FILTER_Y_ROWS < 1 || GPU_IMG_FILTER_Y_ROWS > 8 || GPU_IMG_FILTER_2D_ROWS < 1 || \
     GPU_IMG_FILTER_2D_ROWS > 8 || GPU_IMG_FILTER_X_COLS < 1 || GPU_IMG_FILTER_X_COLS > 8 || \
     GPU_IMG_FILTER_SKIP_ROWS < 1 || GPU_IMG_FILTER_SKIP_ROWS > 8 || \
-    GPU_IMG_ZOOM_Y_ROWS < 1 || GPU_IMG_ZOOM_Y_ROWS > 8 || GPU_IMG_COPY_ROWS < 1 || GPU_IMG_COPY_ROWS > 8
+    GPU_IMG_ZOOM_Y_ROWS < 1 || GPU_IMG_ZOOM_Y_ROWS > 8 || \
+    GPU_IMG_ZOOM_ORDER1_ROWS < 1 || GPU_IMG_ZOOM_ORDER1_ROWS > 8 || \
+    GPU_IMG_COPY_ROWS < 1 || GPU_IMG_COPY_ROWS > 8
 #error "an invocation makes 1 to 8 pixels"
 #endif
 #if GPU_IMG_CONSTANT_LOOP != 0 && GPU_IMG_CONSTANT_LOOP != 1
 #error "GPU_IMG_CONSTANT_LOOP is 0 or 1"
+#endif
+#if GPU_IMG_SKIP_2D_LOOP != 0 && GPU_IMG_SKIP_2D_LOOP != 1
+#error "GPU_IMG_SKIP_2D_LOOP is 0 or 1"
 #endif
 
 #include <float.h>
@@ -396,6 +401,11 @@ static void pass_push(gpu_img_pass *pass, long height, long width, uint32_t cval
   pass->push[3] = 0;
 }
 
+/* Whether the shader tests each weight as it runs: SKIP without MASK. */
+static int tests_weights(uint32_t flags) {
+  return (flags & GPU_IMG_FILTER_SKIP) && !(flags & GPU_IMG_FILTER_MASK);
+}
+
 /* The flags with GPU_IMG_FILTER_LOOP when a pass of `taps` weights, in one
  * row or one column (`line`) or not, is a loop rather than unrolled (see
  * gpu_image_core.h). The loop takes each tap through tap(), which tests the
@@ -404,15 +414,11 @@ static uint32_t loop_flags(uint32_t flags, long taps, int line, long mode) {
   if (flags & GPU_IMG_FILTER_COPY) return flags;
   if (taps > GPU_IMG_UNROLL_TAPS ||
       (flags & (GPU_IMG_FILTER_GENERAL_Y | GPU_IMG_FILTER_GENERAL_X)) != 0 ||
-      (mode == GPU_IMG_MODE_CONSTANT && line && taps >= GPU_IMG_LOOP_CHUNK && GPU_IMG_CONSTANT_LOOP)) {
+      (mode == GPU_IMG_MODE_CONSTANT && line && taps >= GPU_IMG_LOOP_CHUNK && GPU_IMG_CONSTANT_LOOP) ||
+      (tests_weights(flags) && !line && taps > 9 && GPU_IMG_SKIP_2D_LOOP)) {
     flags = (flags | GPU_IMG_FILTER_LOOP) & ~GPU_IMG_FILTER_MASK;
   }
   return flags;
-}
-
-/* Whether the shader tests each weight as it runs: SKIP without MASK. */
-static int tests_weights(uint32_t flags) {
-  return (flags & GPU_IMG_FILTER_SKIP) && !(flags & GPU_IMG_FILTER_MASK);
 }
 
 /* filter_y.comp: a kernel of kh x kw, or the copy. `mask` is two words of
@@ -756,7 +762,7 @@ long gpu_img_zoom_axis(long in_len, long out_len, long order, long mode, long gr
 long gpu_img_zoom_pass(long in_h, long in_w, long out_h, long out_w, long order, long mode,
                        long grid_mode, double cval, uint32_t max_groups_x, gpu_img_pass *pass,
                        uint32_t *words) {
-  const long rows = GPU_IMG_ZOOM_Y_ROWS;
+  const long rows = order == 1 ? GPU_IMG_ZOOM_ORDER1_ROWS : GPU_IMG_ZOOM_Y_ROWS;
   uint32_t cbits;
   if (cval_bits(cval, &cbits) < 0) return -1;
   if (in_h <= 0 || in_w <= 0 || (uint64_t)in_h * (uint64_t)in_w > (uint64_t)INT32_MAX) {

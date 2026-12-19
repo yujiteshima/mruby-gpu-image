@@ -816,6 +816,154 @@ else
   prof = GPU.profile { GPU::Image.convolve(field, kernel) }
   assert_equal("convolve with a GPU::SFloat kernel: it is read where it is",
                [["convolve"], [:profile], 0], [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  k55 = Array.new(5) { |y| Array.new(5) { |x| 1.0 / (1 + (y - 2) * (y - 2) + (x - 2) * (x - 2)) } }
+  k55_gpu = GPU::SFloat.cast(k55)
+  GPU.sync
+  prof = GPU.profile { GPU::Image.convolve(field, k55_gpu) }
+  assert_equal("convolve 5x5 with a GPU::SFloat kernel: one dispatch, no wait, no upload",
+               [["convolve"], [:profile], 0], [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+
+  # ---- 2-D filters across interior and edge workgroups (width > 192) ----
+  # Exercises SPLIT_CONSTANT (unrolled interior + row-looped edges), the
+  # division-free row loop for 2-D GPU::SFloat kernels (> 9 taps) and > 64-tap
+  # kernels, KW > 5 chunking, and GENERAL fold on a 2-D kernel larger than the
+  # image.
+  def ref_filter_2d(img, h, w, weights, kh, kw, convolve, mode, cval)
+    oy = kh / 2 + (convolve && kh.even? ? -1 : 0)
+    ox = kw / 2 + (convolve && kw.even? ? -1 : 0)
+    out = Array.new(h * w, 0.0)
+    h.times do |y|
+      w.times do |x|
+        sum = 0.0
+        kh.times do |ky|
+          kw.times do |kx|
+            wi = convolve ? (kh * kw - 1 - (ky * kw + kx)) : (ky * kw + kx)
+            wt = weights[wi]
+            next if wt.nan? || wt.abs <= 2.220446049250313e-16
+            sy = y + ky - oy
+            sx = x + kx - ox
+            if mode == :constant
+              if sy < 0 || sy >= h || sx < 0 || sx >= w
+                v = cval
+              else
+                v = img[sy * w + sx]
+              end
+            else # :reflect
+              sy = sy < 0 ? -1 - sy : sy
+              sy = sy % (2 * h)
+              sy = 2 * h - 1 - sy if sy >= h
+              sx = sx < 0 ? -1 - sx : sx
+              sx = sx % (2 * w)
+              sx = 2 * w - 1 - sx if sx >= w
+              v = img[sy * w + sx]
+            end
+            sum += wt * v
+          end
+        end
+        sum = 0.0 if sum == 0.0
+        out[y * w + x] = sum
+      end
+    end
+    out
+  end
+
+  def filter_tol(weights, img, cval, mode)
+    used_w = weights.select { |wt| !wt.nan? && wt.abs > 2.220446049250313e-16 }
+    wsum = used_w.map(&:abs).sum
+    m = img.reject(&:nan?).map(&:abs).max || 0.0
+    m = [m, cval.abs].max if mode == :constant && !cval.nan?
+    (used_w.size + 2) * (2.0 ** -24) * wsum * m
+  end
+
+  wh = 16
+  ww = 200
+  wvals = Array.new(wh * ww) { |i| ((i * 7919) % 257 - 128) / 32.0 }
+  # Put a NaN in both an edge workgroup (col 1) and an interior workgroup (col 100)
+  # to confirm skipped weights (0.0, 2^-52, NaN) never leak NaN on either path.
+  wvals[0 * ww + 1] = 0.0 / 0.0
+  wvals[7 * ww + 100] = 0.0 / 0.0
+  wimg = sfloat([wh, ww], wvals)
+
+  k3_skip = [[0.0, 1.0, 0.0], [1.0, -4.0, 2.0 ** -52], [0.0 / 0.0, 1.0, 0.0]]
+  k5_skip = Array.new(5) do |y|
+    Array.new(5) do |x|
+      if (y == 0 && x == 0) || (y == 2 && x == 4)
+        0.0
+      elsif y == 4 && x == 0
+        2.0 ** -52
+      elsif y == 0 && x == 4
+        0.0 / 0.0
+      else
+        1.0 / (1 + (y - 2) * (y - 2) + (x - 2) * (x - 2))
+      end
+    end
+  end
+  k5_skip_gpu = sfloat([5, 5], k5_skip.flatten)
+  k37 = Array.new(3) { |y| Array.new(7) { |x| ((y * 7 + x) % 5 - 2) * 0.25 } }
+  k99 = Array.new(9) { |y| Array.new(9) { |x| (((y * 9 + x) * 13) % 7 - 3) * 0.125 } }
+  k99_gpu = sfloat([9, 9], k99.flatten)
+
+  [
+    ["correlate 3x3 constant (Array, wide)", false, k3_skip, k3_skip, :constant, 2.5,
+     GPU::Image.correlate(wimg, k3_skip, mode: :constant, cval: 2.5)],
+    ["convolve 5x5 constant (Array, wide)", true, k5_skip, k5_skip, :constant, -1.5,
+     GPU::Image.convolve(wimg, k5_skip, mode: :constant, cval: -1.5)],
+    ["convolve 5x5 reflect (GPU::SFloat, wide)", true, k5_skip, k5_skip_gpu, :reflect, 0.0,
+     GPU::Image.convolve(wimg, k5_skip_gpu, mode: :reflect)],
+    ["convolve 5x5 constant (GPU::SFloat, wide)", true, k5_skip, k5_skip_gpu, :constant, -1.5,
+     GPU::Image.convolve(wimg, k5_skip_gpu, mode: :constant, cval: -1.5)],
+    ["convolve 3x7 constant (KW>5 chunked edges, wide)", true, k37, k37, :constant, 0.75,
+     GPU::Image.convolve(wimg, k37, mode: :constant, cval: 0.75)],
+    ["correlate 9x9 reflect (>64 taps, Array, wide)", false, k99, k99, :reflect, 0.0,
+     GPU::Image.correlate(wimg, k99, mode: :reflect)],
+    ["correlate 9x9 constant (>64 taps, GPU::SFloat, wide)", false, k99, k99_gpu, :constant, 1.25,
+     GPU::Image.correlate(wimg, k99_gpu, mode: :constant, cval: 1.25)],
+  ].each do |label, conv, karr, _kobj, mode, cval, got|
+    flat_k = karr.flatten
+    # Compare finite entries cleanly (NaN where reference is NaN, matching float32 rounding).
+    want = ref_filter_2d(wvals, wh, ww, flat_k, karr.size, karr[0].size, conv, mode, cval)
+    tol = filter_tol(flat_k, wvals, cval, mode)
+    ndimage_check(label, got, [wh, ww], tol, want, false)
+  end
+
+  # Verify small image with 5x5 GPU::SFloat kernel (GENERAL fold + 2-D row loop)
+  tiny_vals = Array.new(3 * 4) { |i| (i + 1) * 0.5 }
+  tiny_img = sfloat([3, 4], tiny_vals)
+  [[:reflect, 0.0], [:constant, 3.0]].each do |mode, cval|
+    want = ref_filter_2d(tiny_vals, 3, 4, k55.flatten, 5, 5, true, mode, cval)
+    tol = filter_tol(k55.flatten, tiny_vals, cval, mode)
+    got = GPU::Image.convolve(tiny_img, k55_gpu, mode: mode, cval: cval)
+    ndimage_check("convolve 5x5 GPU::SFloat on [3, 4] #{mode}", got, [3, 4], tol, want, false)
+  end
+
+  # zoom order 1 across odd/even output heights (GPU_IMG_ZOOM_ORDER1_ROWS = 2)
+  z_vals = Array.new(15 * 200) { |i| ((i * 31) % 101 - 50) / 8.0 }
+  z_img = sfloat([15, 200], z_vals)
+  [[29, 101, :nearest], [30, 199, :constant]].each do |oh, ow, mode|
+    zy = oh.to_f / 15.0
+    zx = ow.to_f / 200.0
+    got = GPU::Image.zoom(z_img, [zy, zx], order: 1, mode: mode, cval: 1.5)
+    want = Array.new(oh * ow) do |idx|
+      y = idx / ow
+      x = idx % ow
+      cy = y * 14.0 / (oh - 1)
+      cx = x * 199.0 / (ow - 1)
+      y0 = cy.floor
+      x0 = cx.floor
+      y1 = y0 + 1 < 15 ? y0 + 1 : 14
+      x1 = x0 + 1 < 200 ? x0 + 1 : 199
+      wy1 = cy - y0
+      wy0 = 1.0 - wy1
+      wx1 = cx - x0
+      wx0 = 1.0 - wx1
+      z_vals[y0 * 200 + x0] * wy0 * wx0 +
+        z_vals[y0 * 200 + x1] * wy0 * wx1 +
+        z_vals[y1 * 200 + x0] * wy1 * wx0 +
+        z_vals[y1 * 200 + x1] * wy1 * wx1
+    end
+    ndimage_check("zoom order 1 [15, 200] -> [#{oh}, #{ow}] #{mode}",
+                  got, [oh, ow], 16 * (2.0 ** -24) * 6.25, want, false)
+  end
   GPU.sync
   chained = GPU::Image.colormap(GPU::Image.zoom(GPU::Image.gaussian_filter(field * 2.0, 1.5), 0.5, order: 1))
   assert_true("multiply, gaussian_filter, zoom and colormap wait in one batch", GPU.pending >= 5, "pending = #{GPU.pending}")

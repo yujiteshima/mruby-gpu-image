@@ -38,8 +38,11 @@ cases = [
   ["zoom(frame, 2, order: 1)", lambda { GPU::Image.zoom(frame, 2, order: 1) }],
   ["zoom(frame, 2, order: 0)", lambda { GPU::Image.zoom(frame, 2, order: 0) }],
   ["correlate(frame, 3x3 Array)", lambda { GPU::Image.correlate(frame, k3) }],
+  ["correlate(frame, 3x3 Array, constant)", lambda { GPU::Image.correlate(frame, k3, mode: :constant) }],
   ["convolve(frame, 5x5 Array)", lambda { GPU::Image.convolve(frame, k5) }],
+  ["convolve(frame, 5x5 Array, constant)", lambda { GPU::Image.convolve(frame, k5, mode: :constant) }],
   ["convolve(frame, 5x5 GPU::SFloat)", lambda { GPU::Image.convolve(frame, k5_gpu) }],
+  ["convolve(frame, 5x5 GPU::SFloat, constant)", lambda { GPU::Image.convolve(frame, k5_gpu, mode: :constant) }],
 ]
 
 puts "device: #{GPU.info[:device]}, frame [#{height}, #{width}], #{runs} runs"

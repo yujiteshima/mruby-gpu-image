@@ -19,10 +19,16 @@
 // And the unrolled code must fit in the registers of 4 threads. When it does
 // not, V3D's compiler rolls the loops up again rather than run 2 threads, and
 // then each tap waits for its read before the next. So the passes that
-// would need the most registers -- a kernel larger than the image, and mode
-// constant with CHUNK taps or more in one row or one column -- are a loop of
-// CHUNK unrolled taps instead (LOOP), as is a kernel too large to unroll.
-// The host picks them (src/core/gpu_image_core.h).
+// would need the most registers -- a kernel larger than the image, mode
+// constant with CHUNK taps or more in one row or one column, and a 2-D
+// kernel whose weights the shader tests (above 9 taps) -- are loops
+// instead (LOOP), as is a kernel too large to unroll. For a kernel of one
+// row or one column, LOOP takes CHUNK unrolled taps at a time. For a 2-D
+// kernel, LOOP iterates row by row without dividing each tap's index by the
+// kernel's width, unrolling a row of up to 5 taps or taking CHUNK_2D at a
+// time. In mode constant, a 2-D unrolled kernel also splits interior
+// workgroups (no fold, no edge test, no select) from edge workgroups (a row
+// loop without division). The host picks them (src/core/gpu_image_core.h).
 
 // The modes: gpu_img_mode, and SciPy's NI_ExtendMode.
 const uint NEAREST = 0u;
@@ -40,8 +46,11 @@ const uint GENERAL_X = 16u;  // the same past the left or the right
 const uint LOOP = 32u;       // the taps are a loop of CHUNK unrolled taps, one pixel an invocation
 const uint MASK = 64u;       // MASK_LO and MASK_HI give the weights SKIP leaves out
 
-// The taps that LOOP unrolls at a time: their reads overlap.
+// The taps that LOOP unrolls at a time: their reads overlap. CHUNK is for
+// a kernel of one row or one column; CHUNK_2D is for a row of a 2-D kernel
+// wider than 5 weights (rows of 2 to 5 weights unroll all at once).
 const int CHUNK = 8;
+const int CHUNK_2D = 4;
 
 // s mod p for p > 0, in 0 .. p - 1, also for a negative s. GLSL leaves %
 // undefined for negative operands, so it only sees non-negative ones.
@@ -91,11 +100,11 @@ bool outside(int s, int n) {
 }
 
 // SciPy's correlate leaves out a weight w with |w| <= DBL_EPSILON (2^-52),
-// which leaves out NaN too. In bits: magnitude above 2^-52 and at most
-// infinity's.
+// which leaves out NaN too. In bits: magnitude above 2^-52 (0x25800000) and
+// at most infinity's (0x7f800000), as one unsigned range test.
 bool used(uint bits) {
     uint m = bits & 0x7fffffffu;
-    return m > 0x25800000u && m <= 0x7f800000u;
+    return (m - 0x25800001u) < 0x5a000000u;
 }
 
 // Whether tap k, in the order a correlation takes the weights, is in the
