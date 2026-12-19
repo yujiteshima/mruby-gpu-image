@@ -1,0 +1,165 @@
+== colormap
+nil: TypeError: the values must be a GPU::SFloat, got NilClass
+GPU::UInt8: TypeError: the values must be a GPU::SFloat, got GPU::UInt8 (uint8)
+a complex array: TypeError: the values must be a GPU::SFloat, got a complex array (GPU::SComplex); take its .real or its .magnitude first
+an array without a buffer (dup): TypeError: the values must be a GPU::SFloat, got GPU::SFloat
+three dimensions: GPU::ShapeError: the values must be two-dimensional, [height, width], got shape [2, 2, 2]
+one dimension: GPU::ShapeError: the values must be two-dimensional, [height, width], got shape [3]
+name 1: TypeError: the colormap's name must be a Symbol or a String, got Integer
+name :jet: ArgumentError: unknown colormap jet (GPU::Image.colormaps lists the names)
+name "jet": ArgumentError: unknown colormap jet (GPU::Image.colormaps lists the names)
+a bad name before a bad limit: ArgumentError: unknown colormap jet (GPU::Image.colormaps lists the names)
+vmin "0": TypeError: vmin must be a number or nil, got String
+vmax :one: TypeError: vmax must be a number or nil, got Symbol
+vmin 2**64: TypeError: vmin must be a number or nil, got Integer
+vmin Infinity: ArgumentError: vmin must be a finite float32 value, got Infinity
+vmin -Infinity: ArgumentError: vmin must be a finite float32 value, got -Infinity
+vmax NaN: ArgumentError: vmax must be a finite float32 value, got NaN
+vmin 1e39: ArgumentError: vmin must be a finite float32 value, got 1.0e+39
+vmin 2, vmax 1: ArgumentError: vmin (2.0) must not be greater than vmax (1.0)
+vmin 100 above the data: ArgumentError: vmin (100.0) must not be greater than vmax (20.0)
+vmax -10 below the data: ArgumentError: vmin (1.0) must not be greater than vmax (-10.0)
+GPU::SFloat#colormap(:jet): ArgumentError: unknown colormap jet (GPU::Image.colormaps lists the names)
+== encode_png and write_png
+encode_png(nil): TypeError: the image must be a GPU::UInt8, got NilClass
+encode_png(GPU::SFloat): TypeError: the image must be a GPU::UInt8, got GPU::SFloat (float32)
+encode_png(GPU::Int32): TypeError: the image must be a GPU::UInt8, got GPU::Int32 (int32)
+encode_png(an array without a buffer): TypeError: the image must be a GPU::UInt8, got GPU::UInt8
+encode_png([2, 2, 4]): GPU::ShapeError: the image must be [height, width] (gray) or [height, width, 3] (RGB), with no extent of 0, got shape [2, 2, 4]
+encode_png([0, 2]): GPU::ShapeError: the image must be [height, width] (gray) or [height, width, 3] (RGB), with no extent of 0, got shape [0, 2]
+encode_png([2, 0, 3]): GPU::ShapeError: the image must be [height, width] (gray) or [height, width, 3] (RGB), with no extent of 0, got shape [2, 0, 3]
+encode_png([2]): GPU::ShapeError: the image must be [height, width] (gray) or [height, width, 3] (RGB), with no extent of 0, got shape [2]
+encode_png([1, 2, 3, 1]): GPU::ShapeError: the image must be [height, width] (gray) or [height, width, 3] (RGB), with no extent of 0, got shape [1, 2, 3, 1]
+write_png to a missing directory: Errno::ENOENT: No such file or directory - /nonexistent-dir/x.png
+write_png(1, ...): TypeError: Integer cannot be converted to String
+write_png(nil, ...): TypeError: nil cannot be converted to String
+write_png(:x, ...): TypeError: Symbol cannot be converted to String
+write_png with a NUL in the path: ArgumentError: string contains null byte
+write_png(path, GPU::SFloat): TypeError: the image must be a GPU::UInt8, got GPU::SFloat (float32)
+write_png(path, [2, 2, 2]): GPU::ShapeError: the image must be [height, width] (gray) or [height, width, 3] (RGB), with no extent of 0, got shape [2, 2, 2]
+GPU::UInt8#write_png to a missing directory: Errno::ENOENT: No such file or directory - /nonexistent-dir/x.png
+== gaussian_filter
+nil: TypeError: the image must be a GPU::SFloat, got NilClass
+GPU::UInt8: TypeError: gaussian_filter: the image must be a GPU::SFloat, got GPU::UInt8 (uint8); GPU::SFloat.cast(image) converts it on the GPU
+a complex array: TypeError: the image must be a GPU::SFloat, got a complex array (GPU::SComplex); take its .real or its .magnitude first
+an array without a buffer (dup): TypeError: the image must be a GPU::SFloat, got GPU::SFloat
+three dimensions: GPU::ShapeError: the image must be two-dimensional, [height, width], got shape [2, 2, 2]
+sigma "1": TypeError: gaussian_filter: sigma must be a number, got String
+sigma 2**64: TypeError: gaussian_filter: sigma must be a number, got Integer
+sigma of three: ArgumentError: gaussian_filter: sigma must be one value, or an Array of two (one for each axis); got an Array of 3
+sigma -1: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got -1
+sigma NaN: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got nan
+sigma -NaN: ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got nan
+weight NaN: ArgumentError: gaussian_filter: sigma 1e-10 and order 32 give a weight of nan, which does not fit in float32
+order 1.5: TypeError: gaussian_filter: order must be an Integer, got Float
+order nil: TypeError: gaussian_filter: order must be an Integer, got NilClass
+order 2**64: TypeError: gaussian_filter: order must be an Integer, got Integer
+order 40: ArgumentError: gaussian_filter: order must be 0 to 32, got 40
+order 10**12: ArgumentError: gaussian_filter: order must be 0 to 32, got 1000000000
+order -10**12: ArgumentError: gaussian_filter: order must be 0 to 32, got -1000000000
+order [0, -1]: ArgumentError: gaussian_filter: order must be 0 to 32, got -1
+mode :foo: ArgumentError: gaussian_filter: unknown mode "foo" (the modes are reflect, constant, nearest, mirror, wrap, grid-mirror, grid-constant and grid-wrap)
+mode of 50 letters: ArgumentError: gaussian_filter: unknown mode "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" (the modes are reflect, constant, nearest, mirror, wrap, grid-mirror, grid-constant and grid-wrap)
+mode 1: TypeError: gaussian_filter: mode must be a Symbol or a String, got Integer
+mode nil: TypeError: gaussian_filter: mode must be a Symbol or a String, got NilClass
+mode [:wrap, :bad]: ArgumentError: gaussian_filter: unknown mode "bad" (the modes are reflect, constant, nearest, mirror, wrap, grid-mirror, grid-constant and grid-wrap)
+radius -2: ArgumentError: gaussian_filter: radius must be 0 or more, got -2
+radius -10**15: ArgumentError: gaussian_filter: radius must be 0 or more, got -1000000000000000
+radius 40000: ArgumentError: gaussian_filter: radius must be 0 to 32767, got 40000
+radius 10**12: ArgumentError: gaussian_filter: radius must be 0 to 32767, got 1000000000
+radius "2": TypeError: gaussian_filter: radius must be an Integer, got String
+radius [1, -1]: ArgumentError: gaussian_filter: radius must be 0 or more, got -1
+radius of three: ArgumentError: gaussian_filter: radius must be one value, or an Array of two (one for each axis); got an Array of 3
+cval 1e39: ArgumentError: gaussian_filter: cval must be a float32 value, got 1e+39
+cval "0": TypeError: gaussian_filter: cval must be a number, got String
+cval nil: TypeError: gaussian_filter: cval must be a number, got NilClass
+truncate Infinity: ArgumentError: gaussian_filter: truncate must be a finite number, got inf
+truncate :x: TypeError: gaussian_filter: truncate must be a number, got Symbol
+sigma 1e9: ArgumentError: gaussian_filter: truncate * sigma gives a radius of 4000000000, more than 32767; give radius: instead
+truncate -10: ArgumentError: gaussian_filter: the radius must be 0 or more, and int(truncate * sigma + 0.5) is -9
+sigma 0.01, order 32: ArgumentError: gaussian_filter: sigma 0.01 and order 32 give a weight of 1.91899e+81, which does not fit in float32
+GPU::SFloat#gaussian_filter(-1): ArgumentError: gaussian_filter: sigma must be a finite number, 0 or more, got -1
+== correlate and convolve
+correlate: nil image: TypeError: the image must be a GPU::SFloat, got NilClass
+correlate: GPU::UInt8 image: TypeError: correlate: the image must be a GPU::SFloat, got GPU::UInt8 (uint8); GPU::SFloat.cast(image) converts it on the GPU
+correlate: nil weights: TypeError: correlate: the weights must be an Array of Arrays of numbers or a GPU::SFloat, got NilClass
+correlate: [] weights: GPU::ShapeError: correlate: the weights must be two-dimensional: an Array of rows, each an Array of numbers
+correlate: flat weights: GPU::ShapeError: correlate: the weights must be two-dimensional: an Array of rows, each an Array of numbers
+correlate: ragged weights: GPU::ShapeError: correlate: the rows of the weights must all be Arrays of 2 numbers
+correlate: a row that is no Array: GPU::ShapeError: correlate: the rows of the weights must all be Arrays of 2 numbers
+correlate: a Symbol weight: TypeError: correlate: a weight must be a number, got Symbol
+correlate: a weight of 2**64: TypeError: correlate: a weight must be a number, got Integer
+correlate: a weight of 1e39: ArgumentError: correlate: the weight 1e+39 does not fit in float32
+correlate: origin 5: ArgumentError: correlate: origin 5 is out of range for an axis of 1 weights: it must be 0 to 0
+correlate: origin 10**12: ArgumentError: correlate: origin 1000000000 is out of range for an axis of 1 weights: it must be 0 to 0
+correlate: origin 1, two weights: ArgumentError: correlate: origin 1 is out of range for an axis of 1 weights: it must be 0 to 0
+correlate: origin of three: ArgumentError: correlate: origin must be one value, or an Array of two (one for each axis); got an Array of 3
+correlate: origin 0.5: TypeError: correlate: origin must be an Integer, got Float
+correlate: 70000 columns: GPU::ShapeError: correlate: a kernel may have 1 to 65535 rows and columns, got [1, 70000]
+correlate: 5000 x 5000 weights: GPU::ShapeError: correlate: a kernel may have at most 16777216 weights, got [5000, 5000]
+correlate: GPU::SFloat weights of one dimension: GPU::ShapeError: the weights must be two-dimensional, [rows, columns], got shape [3]
+correlate: GPU::SFloat weights of three dimensions: GPU::ShapeError: the weights must be two-dimensional, [rows, columns], got shape [1, 1, 3]
+correlate: GPU::UInt8 weights: TypeError: the weights must be a GPU::SFloat, got GPU::UInt8 (uint8)
+correlate: complex weights: TypeError: the weights must be a GPU::SFloat, got a complex array (GPU::SComplex); take its .real or its .magnitude first
+correlate: weights without a buffer (dup): TypeError: correlate: the weights must be an Array of Arrays of numbers or a GPU::SFloat, got GPU::SFloat
+correlate: GPU::SFloat weights, origin 5: ArgumentError: correlate: origin 5 is out of range for an axis of 2 weights: it must be -1 to 0
+correlate: GPU::SFloat weights of 70000 columns: GPU::ShapeError: correlate: a kernel may have 1 to 65535 rows and columns, got [1, 70000]
+convolve: nil image: TypeError: the image must be a GPU::SFloat, got NilClass
+convolve: GPU::UInt8 image: TypeError: convolve: the image must be a GPU::SFloat, got GPU::UInt8 (uint8); GPU::SFloat.cast(image) converts it on the GPU
+convolve: nil weights: TypeError: convolve: the weights must be an Array of Arrays of numbers or a GPU::SFloat, got NilClass
+convolve: [] weights: GPU::ShapeError: convolve: the weights must be two-dimensional: an Array of rows, each an Array of numbers
+convolve: flat weights: GPU::ShapeError: convolve: the weights must be two-dimensional: an Array of rows, each an Array of numbers
+convolve: ragged weights: GPU::ShapeError: convolve: the rows of the weights must all be Arrays of 2 numbers
+convolve: a row that is no Array: GPU::ShapeError: convolve: the rows of the weights must all be Arrays of 2 numbers
+convolve: a Symbol weight: TypeError: convolve: a weight must be a number, got Symbol
+convolve: a weight of 2**64: TypeError: convolve: a weight must be a number, got Integer
+convolve: a weight of 1e39: ArgumentError: convolve: the weight 1e+39 does not fit in float32
+convolve: origin 5: ArgumentError: convolve: origin 5 is out of range for an axis of 1 weights: it must be 0 to 0
+convolve: origin 10**12: ArgumentError: convolve: origin 1000000000 is out of range for an axis of 1 weights: it must be 0 to 0
+convolve: origin 1, two weights: ArgumentError: convolve: origin 1 is out of range for an axis of 1 weights: it must be 0 to 0
+convolve: origin of three: ArgumentError: convolve: origin must be one value, or an Array of two (one for each axis); got an Array of 3
+convolve: origin 0.5: TypeError: convolve: origin must be an Integer, got Float
+convolve: 70000 columns: GPU::ShapeError: convolve: a kernel may have 1 to 65535 rows and columns, got [1, 70000]
+convolve: 5000 x 5000 weights: GPU::ShapeError: convolve: a kernel may have at most 16777216 weights, got [5000, 5000]
+convolve: GPU::SFloat weights of one dimension: GPU::ShapeError: the weights must be two-dimensional, [rows, columns], got shape [3]
+convolve: GPU::SFloat weights of three dimensions: GPU::ShapeError: the weights must be two-dimensional, [rows, columns], got shape [1, 1, 3]
+convolve: GPU::UInt8 weights: TypeError: the weights must be a GPU::SFloat, got GPU::UInt8 (uint8)
+convolve: complex weights: TypeError: the weights must be a GPU::SFloat, got a complex array (GPU::SComplex); take its .real or its .magnitude first
+convolve: weights without a buffer (dup): TypeError: convolve: the weights must be an Array of Arrays of numbers or a GPU::SFloat, got GPU::SFloat
+convolve: GPU::SFloat weights, origin 5: ArgumentError: convolve: origin 5 is out of range for an axis of 2 weights: it must be -1 to 0
+convolve: GPU::SFloat weights of 70000 columns: GPU::ShapeError: convolve: a kernel may have 1 to 65535 rows and columns, got [1, 70000]
+correlate: origin nil: TypeError: correlate: origin must be an Integer, got NilClass
+correlate: origin [0, nil]: TypeError: correlate: origin must be an Integer, got NilClass
+correlate: mode nil: TypeError: correlate: mode must be a Symbol or a String, got NilClass
+correlate: mode :nope: ArgumentError: correlate: unknown mode "nope" (the modes are reflect, constant, nearest, mirror, wrap, grid-mirror, grid-constant and grid-wrap)
+correlate: mode 3: TypeError: correlate: mode must be a Symbol or a String, got Integer
+convolve: cval "0": TypeError: convolve: cval must be a number, got String
+convolve: cval -1e39: ArgumentError: convolve: cval must be a float32 value, got -1e+39
+correlate: a [0, 3] image, a weight of 1e39: ArgumentError: correlate: the weight 1e+39 does not fit in float32
+== zoom
+nil: TypeError: the image must be a GPU::SFloat, got NilClass
+GPU::UInt8: TypeError: zoom: the image must be a GPU::SFloat, got GPU::UInt8 (uint8); GPU::SFloat.cast(image) converts it on the GPU
+three dimensions: GPU::ShapeError: the image must be two-dimensional, [height, width], got shape [2, 2, 2]
+no order: 3, the default: ArgumentError: zoom: order 3 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear); 3 is the default, as in SciPy
+order nil: TypeError: zoom: order must be an Integer, got NilClass
+order 3: ArgumentError: zoom: order 3 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear)
+order 7: ArgumentError: zoom: order must be 0 to 5, got 7
+order -1: ArgumentError: zoom: order must be 0 to 5, got -1
+order 10**12: ArgumentError: zoom: order must be 0 to 5, got 1000000000
+order 1.0: TypeError: zoom: order must be an Integer, got Float
+order 2**64: TypeError: zoom: order must be an Integer, got Integer
+mode :bogus: ArgumentError: zoom: unknown mode "bogus" (the modes are reflect, constant, nearest, mirror, wrap, grid-mirror, grid-constant and grid-wrap)
+mode :bogus, order 9: ArgumentError: zoom: order must be 0 to 5, got 9
+cval 1e39: ArgumentError: zoom: cval must be a float32 value, got 1e+39
+cval "0": TypeError: zoom: cval must be a number, got String
+cval nil: TypeError: zoom: cval must be a number, got NilClass
+mode nil: TypeError: zoom: mode must be a Symbol or a String, got NilClass
+zoom nil: TypeError: zoom: zoom must be a number, got NilClass
+zoom -1: ArgumentError: zoom: zoom must be a finite number, 0 or more, got -1
+zoom NaN: ArgumentError: zoom: zoom must be a finite number, 0 or more, got nan
+zoom "2": TypeError: zoom: zoom must be a number, got String
+zoom [2, :x]: TypeError: zoom: zoom must be a number, got Symbol
+zoom of three: ArgumentError: zoom: zoom must be one value, or an Array of two (one for each axis); got an Array of 3
+zoom 3e6: GPU::ShapeError: zoom: an image may have at most 2147483647 pixels, got [12000000, 15000000]
+zoom [1, 4e6]: GPU::ShapeError: zoom: an image may be at most 16777215 pixels wide, got 20000000
+GPU::SFloat#zoom(2): order 3 given: ArgumentError: zoom: order 3 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear)

@@ -1,0 +1,41 @@
+== encode_png: the reference images
+gray16: 74 bytes, the reference file: true
+gray16: write_png returns: 74
+rgb16: 131 bytes, the reference file: true
+rgb16: write_png returns: 131
+noise32: 1124 bytes, the reference file: true
+noise32: write_png returns: 1124
+flat: 381 bytes, the reference file: true
+flat: write_png returns: 381
+gray1: 67 bytes, the reference file: true
+gray1: write_png returns: 67
+rgb1: 69 bytes, the reference file: true
+rgb1: write_png returns: 69
+viridis_ramp: 404 bytes, the reference file: true
+viridis_ramp: write_png returns: 404
+rings: 1201 bytes, the reference file: true
+rings: write_png returns: 1201
+wave: 193 bytes, the reference file: true
+wave: write_png returns: 193
+viridis_rings: 16700 bytes, the reference file: true
+viridis_rings: write_png returns: 16700
+== GPU::UInt8#encode_png
+gray16.encode_png is the reference: true
+== write_png
+write_png(rgb16) returns: 131
+the file is the reference: true
+write_png(gray1) over it returns: 67
+the file's size: 67
+the file is the reference: true
+rgb16.write_png returns: 131
+the file is the reference: true
+== Example 1: frame.write_png, a grey frame of 640 x 480
+bytes written: 307768
+the file's size: 307768
+CRC-32 of the file: 2310460410
+the file is encode_png's: true
+== Example 1: out.colormap.write_png, 256 x 256 with the limits from the data
+bytes written: 85372
+the file's size: 85372
+CRC-32 of the file: 3225060982
+the same file as with vmin 0 and vmax 250: true

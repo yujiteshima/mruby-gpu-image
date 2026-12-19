@@ -1,0 +1,7 @@
+== 300 rounds of the image functions, a collection every 64 arrays
+wrong results: 0
+most arrays alive, beyond those before: under 200: true
+== temporaries as the arguments
+wrong results: 0
+== what is left
+arrays alive, beyond those before: under 16: true
