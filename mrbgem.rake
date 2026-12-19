@@ -26,6 +26,11 @@ MRuby::Gem::Specification.new('mruby-gpu-image') do |spec|
     objfile(f.relative_path_from(dir).pathmap("#{build_dir}/%X"))
   end
 
+  # The tests are test/*.rb. mruby reads test/**/*.rb by default, and
+  # test/spinel/ holds the programs that `spin test` runs on the binding for
+  # Spinel (test/spinel/README.md).
+  spec.test_rbfiles = Dir.glob(File.join(dir, 'test/*.rb')).sort
+
   # No library of its own: the Vulkan loader, the one link dependency, comes
   # with mruby-gpu-runtime. The PNG encoder is in src/core/png.c and needs no
   # zlib or libpng, and files are written with POSIX calls (C stdio on
