@@ -375,24 +375,29 @@ enum {
 /* A pass is LOOP, rather than unrolled, when its kernel has more than
  * GPU_IMG_UNROLL_TAPS weights, or when unrolled it would need more
  * registers than 4 threads of V3D have: a kernel larger than the image
- * (GENERAL), and mode constant with GPU_IMG_LOOP_CHUNK taps or more in one
- * row or one column, unless GPU_IMG_CONSTANT_LOOP is 0. V3D's compiler
- * rolls up the loops of a shader that does not fit, and then each tap
- * waits for its read (README.md, "Design"). A kernel of more rows and
- * columns stays unrolled in mode constant: in a loop, each tap divides to
- * find its row and column. So does a kernel whose weights the shader must
- * test (SKIP without MASK: a GPU::SFloat kernel), with fewer pixels an
- * invocation: as a loop, the 8 taps of a chunk of a kernel of more than one
- * column did not fit either. */
+ * (GENERAL), mode constant with GPU_IMG_LOOP_CHUNK taps or more in one row
+ * or one column (unless GPU_IMG_CONSTANT_LOOP is 0), and a 2-D kernel of
+ * more than 9 weights whose weights the shader must test (SKIP without
+ * MASK: a GPU::SFloat kernel, unless GPU_IMG_SKIP_2D_LOOP is 0). V3D's
+ * compiler rolls up the loops of a shader that does not fit, and then each
+ * tap waits for its read (README.md, "Design"). For a 2-D kernel, LOOP
+ * iterates row by row without dividing each tap's index by the width; in
+ * mode constant, an unrolled 2-D kernel splits interior workgroups from a
+ * row loop for edge workgroups. */
 #ifndef GPU_IMG_CONSTANT_LOOP
 #define GPU_IMG_CONSTANT_LOOP 1
+#endif
+#ifndef GPU_IMG_SKIP_2D_LOOP
+#define GPU_IMG_SKIP_2D_LOOP 1
 #endif
 
 /* How many pixels an invocation makes, 1 to 8: filter_y with a kernel of
  * one column, and with one of more columns and at most 9 weights (one
  * pixel with more); filter_x; a pass of one row or one column whose
  * weights the shader tests (SKIP_ROWS; with more columns, one pixel);
- * zoom; the copy. LOOP makes one. A build may set other values
+ * zoom (order 0 and order 1 separately: order 1 reads four source pixels
+ * and four table words per output row, so 4 rows ran 2 threads on V3D);
+ * the copy. LOOP makes one. A build may set other values
  * (-DGPU_IMG_FILTER_Y_ROWS=8) to measure them. */
 #ifndef GPU_IMG_FILTER_Y_ROWS
 #define GPU_IMG_FILTER_Y_ROWS 4L
@@ -408,6 +413,9 @@ enum {
 #endif
 #ifndef GPU_IMG_ZOOM_Y_ROWS
 #define GPU_IMG_ZOOM_Y_ROWS 4L
+#endif
+#ifndef GPU_IMG_ZOOM_ORDER1_ROWS
+#define GPU_IMG_ZOOM_ORDER1_ROWS 2L
 #endif
 #ifndef GPU_IMG_COPY_ROWS
 #define GPU_IMG_COPY_ROWS 8L
