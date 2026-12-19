@@ -1,7 +1,7 @@
 // thresholds.glsl -- the colormap's table for limits that are on the GPU.
 //
 // limits_table.comp includes this file. It computes what table_fill() in
-// src/colormap.c computes on the host, for limits that are float32 values:
+// src/core/colormap.c computes on the host, for limits that are float32 values:
 // for each table entry, the key of the smallest float that gets that entry or
 // a later one. The host does it with float64 arithmetic, which a GPU may not
 // have (the Raspberry Pi 5's does not) and which GLSL does not promise to
@@ -15,7 +15,7 @@
 //
 // What is computed. With v0 < v1 the limits, the entry of a value x is at
 // least e (1 <= e <= 255) when t >= e / 256, where, as in entry_of() of
-// src/colormap.c,
+// src/core/colormap.c,
 //
 //   d = float32(float64(x) - v0)
 //   t = float32(float64(d) / (v1 - v0))        v1 - v0 rounded to float64
@@ -37,7 +37,7 @@
 // An exponent e is kept as e + EXP_BIAS, so that it is never negative.
 #define EXP_BIAS 512u
 
-// What NaN becomes: black, as NAN_COLOR in src/colormap.c.
+// What NaN becomes: black, as NAN_COLOR in src/core/colormap.c.
 #define NAN_COLOR 0x000000u
 
 struct U64 { uint hi; uint lo; };
@@ -284,7 +284,7 @@ uint smallest_d(uint e, Wide r) {
 }
 
 // The key of a float: an integer that orders as the floats do, from
-// -infinity to +infinity. As in src/colormap.c and colormap.comp.
+// -infinity to +infinity. As in src/core/colormap.c and colormap.comp.
 uint key_of(uint bits) {
     return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 }
@@ -316,7 +316,7 @@ uint table_word(uint e, uint min_key, uint max_key, uint first) {
 
     if (v0 == v1) {
         // Every value gets the first entry, NaN and infinity too, and no key
-        // reaches the thresholds: table_fill() in src/colormap.c.
+        // reaches the thresholds: table_fill() in src/core/colormap.c.
         return e == 0u ? first : 0xffffffffu;
     }
     if (e == 0u) return NAN_COLOR;

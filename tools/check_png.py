@@ -6,7 +6,7 @@
     python3 tools/check_png.py --matplotlib    # take viridis from matplotlib, not from src/
     python3 tools/check_png.py file.png ...    # only decode these and print what they hold
 
-It reads a PNG with Python's zlib (the real zlib, not src/png.c): it checks
+It reads a PNG with Python's zlib (the real zlib, not src/core/png.c): it checks
 the signature and each chunk's CRC, inflates the IDAT data, undoes the row
 filters, and compares the pixels with the same formulas test/image_test.rb
 makes the images from. Only the standard library is needed, except with
@@ -109,11 +109,11 @@ def viridis(use_matplotlib):
         import numpy
         table = matplotlib.colormaps["viridis"](numpy.arange(256), bytes=True)
         return [tuple(int(v) for v in row[:3]) for row in table], "matplotlib %s" % matplotlib.__version__
-    src = open(os.path.join(ROOT, "src", "colormap_data.h")).read()
+    src = open(os.path.join(ROOT, "src", "core", "colormap_data.h")).read()
     body = re.search(r"image_cmap_viridis\[256\]\[3\] = \{(.*?)\};", src, re.S).group(1)
     table = [tuple(int(v) for v in row) for row in re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+)\}", body)]
     assert len(table) == 256
-    return table, "src/colormap_data.h"
+    return table, "src/core/colormap_data.h"
 
 
 def expected(use_matplotlib):

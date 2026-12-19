@@ -1,55 +1,253 @@
-/* gpu_image_core.h -- the core of mruby-gpu-image: plain C.
+/* gpu_image_core.h -- the core of mruby-gpu-image: images on the runtime's
+ * core, in plain C.
  *
- * This header and the C files next to it include no mruby header and no
- * Vulkan header (mruby-gpu-runtime's docs/spinel.md, "Rules for a core"):
- * they take and return plain C types and arrays, and report a failure as a
- * value, with the reason in one record that the caller reads
- * (gpu_img_last_error_kind and gpu_img_last_error_message). The binding for
- * mruby (src/ndimage.c) turns that record into an exception.
+ * Both forms of image are built on it (mruby-gpu-runtime's docs/spinel.md,
+ * section 6): the binding for mruby (the C files in src/) and the binding for
+ * Spinel. The core includes no mruby header, no Spinel header and no Vulkan
+ * header, and it never raises. It follows the conventions of the runtime's
+ * gpu_core.h:
  *
- * What is here today is the part of gaussian_filter, zoom, correlate and
- * convolve that decides what the GPU computes: SciPy's arguments and their
- * checks, the Gaussian weights, zoom's output shape and the source pixels
- * and weights of each output row and column, where a kernel sits, and which
- * shader each dispatch runs, specialized how. The dispatches themselves are
- * recorded by src/ndimage.c through
- * mruby-gpu-runtime's C API 0.1, which takes an mrb_state; they move here
- * when the runtime has a core API of its own (mruby-gpu-runtime#26).
+ *  - An image is a gpu_core_buffer of the runtime's core, and its dtype and
+ *    its shape are the buffer's: float32 of [height, width] for the colormap,
+ *    gaussian_filter, correlate, convolve and zoom; uint8 of [height, width]
+ *    or [height, width, 3] for PNG. A complex array of mruby-gpu-narray is a
+ *    float32 buffer with GPU_IMG_TAG_COMPLEX in its tag, and none of these
+ *    takes one.
+ *  - A function that makes an image returns a new buffer, which the caller
+ *    owns, or NULL. Another returns 0 or a count, or -1. The reason for a
+ *    failure is in the runtime's last-error record
+ *    (gpu_core_last_error_kind(), _message()), and the binding raises what it
+ *    stands for. The messages are the ones mruby-gpu-image has always raised.
+ *  - Arguments and results are integers, doubles, C strings, plain pointers
+ *    and handles, so that Spinel's ffi_func can call every function in the
+ *    first part of this header. Two values, one for each axis, are an array
+ *    of two, the first for axis 0 (the rows).
+ *  - A function that makes a buffer may start a collection (the runtime's
+ *    collect hook) before it returns. A buffer the caller passes in must stay
+ *    reachable until the call returns: an object that holds one is kept in a
+ *    local variable, in `self` or in an argument.
+ *  - The pipelines, and the buffers kept from one call to the next (the
+ *    colormap's tables, the weights, gaussian_filter's intermediate image),
+ *    belong to the one device of the process. They are made the first time
+ *    a call needs them, and gpu_img_shutdown() gives them back.
+ *  - Host code that computes in floating point does not contract (no fused
+ *    multiply-add), so that it gives the same bits in every build.
+ *  - Everything runs on one thread.
  *
- * The functions follow SciPy 1.13 (scipy/ndimage/_filters.py,
- * _interpolation.py, src/ni_filters.c, ni_interpolation.c and ni_support.c),
- * and repeat its arithmetic in double precision. None of them allocates.
+ * A binding calls the checks below in the order in which it reads its
+ * arguments, so that a call with two mistakes raises for the same one in
+ * both forms. What a binding does on its own: reading Ruby values (a Symbol
+ * or a String for a name, Integers and Floats, keywords, one value or an
+ * Array of two for the two axes, nested Arrays of weights), the TypeError
+ * that names the class of a wrong argument, the class of the result, and
+ * the String of a PNG. A message that prints a Float is the binding's too,
+ * so that the number reads as its Ruby prints a Float: a finite float32
+ * limit of the colormap, and vmin not above vmax. The core checks those as
+ * well, with messages of its own, for a caller in C.
+ *
+ * This file includes "gpu_core.h", a copy of the runtime's
+ * src/core/gpu_core.h kept next to it, because spin gives a package's C no
+ * path to another package's headers. CI fails when the copy differs from
+ * the runtime's, and gpu_img_check_core() fails when the runtime it runs
+ * with has another API.
+ *
+ * The second part of this header, from "Boundary modes" on, is how the core
+ * plans the passes of gaussian_filter, correlate, convolve and zoom: what
+ * the shaders compute, with which constants. The bindings do not call it.
  */
 #ifndef GPU_IMAGE_CORE_H
 #define GPU_IMAGE_CORE_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include "gpu_core.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* ---- Errors ----
+/* ---- API version ----
  *
- * A function that can fail returns -1 and records why. The record holds
- * from that failure until the next one. The values of the kinds are those
- * of gpu_core_error_kind in mruby-gpu-runtime's docs/spinel.md, so that the
- * record can become the runtime's without a change of meaning. */
-typedef enum gpu_img_error_kind {
-  GPU_IMG_OK       = 0,
-  GPU_IMG_SHAPE    = 6,   /* GPU::ShapeError */
-  GPU_IMG_ARGUMENT = 7    /* ArgumentError */
-} gpu_img_error_kind;
+ * The version of this header. The rules are those of GPU_CORE_API_VERSION. */
+#define GPU_IMG_API_VERSION_MAJOR 0
+#define GPU_IMG_API_VERSION_MINOR 1
+#define GPU_IMG_API_VERSION ((GPU_IMG_API_VERSION_MAJOR << 16) | GPU_IMG_API_VERSION_MINOR)
 
-/* Record a failure of `kind` with a printf-style message, and return -1. */
-long gpu_img_fail(long kind, const char *format, ...)
-#if defined(__GNUC__) || defined(__clang__)
-  __attribute__((format(printf, 2, 3)))
-#endif
-  ;
-long        gpu_img_last_error_kind(void);
-const char *gpu_img_last_error_message(void);
+long gpu_img_api_version(void);
+
+/* ---- Start and stop ---- */
+
+/* Check that the runtime's core is the API version of the copy of gpu_core.h
+ * that this core was compiled with: the same major number, and while it is
+ * 0 the same minor number. 0, or -1 (GPU_CORE_RUNTIME) with a message that
+ * names both versions. Needs no device. A binding calls it once, when it
+ * loads. */
+long gpu_img_check_core(void);
+
+/* Give back what the core holds: on the device, the pipelines and the kept
+ * buffers, and on the host, the memory that PNG keeps between calls ("PNG"
+ * below). Call it before the runtime's core shuts the device down. The next
+ * call that needs them makes them again. */
+void gpu_img_shutdown(void);
+
+/* ---- Images ---- */
+
+/* The bit of a buffer's tag (gpu_core_buffer_tag) that marks a complex
+ * array: GPU_NA_TAG_COMPLEX of mruby-gpu-narray's gpu_narray_core.h, which
+ * sets it. CI fails when narray's header gives it another value. */
+#define GPU_IMG_TAG_COMPLEX 1u
+
+/* The image of gaussian_filter, correlate, convolve or zoom: float32, not
+ * complex, and of two dimensions (GPU_CORE_SHAPE when not). 0 or -1. A
+ * binding calls it after it has checked the class of the argument. */
+long gpu_img_image_check(const gpu_core_buffer *image);
+
+/* ---- Colormaps ----
+ *
+ * Values to RGB bytes, as matplotlib's Normalize and Colormap make them
+ * (README.md, "Design"). A limit that is not given is the smallest or the
+ * largest finite value of the data. */
+
+/* The colormaps: their number, the name of each (matplotlib's), and the one
+ * a call without a name takes (viridis, as in matplotlib).
+ * gpu_img_colormap_name() returns NULL for an index that is not one. */
+long        gpu_img_colormap_count(void);
+const char *gpu_img_colormap_name(long index);
+long        gpu_img_colormap_default(void);
+
+/* The values: float32, not complex, and of two dimensions (GPU_CORE_SHAPE
+ * when not). 0 or -1. */
+long gpu_img_colormap_check(const gpu_core_buffer *values);
+
+/* The limits of a colormap of `values`, from those given (a flag and a
+ * number for each): 1 when neither is given and the values are not empty,
+ * for the GPU then finds both, in the same batch as the colormap, and
+ * nothing is read here; 0 with the limits in limits[0] (vmin) and limits[1]
+ * (vmax) otherwise; -1 on failure. A limit must be a finite float32 value.
+ * When one limit is given the values are read here, which waits for the
+ * dispatches that write them, and the other is their smallest or largest
+ * finite value: only so can a limit on the wrong side of the data be an
+ * error. With no finite value it is 0 or 1, moved to the limit given if
+ * that is on the wrong side, so that this is never an error. The limits
+ * that come back may be in the wrong order: the binding checks
+ * limits[0] <= limits[1] before it calls gpu_img_colormap(). */
+long gpu_img_colormap_limits(gpu_core_buffer *values, long has_vmin, double vmin, long has_vmax,
+                             double vmax, double *limits);
+
+/* A new uint8 image of [height, width, 3]: the colors of `values` in
+ * colormap `colormap`, with the limits vmin and vmax, or, when `from_data`
+ * is not 0 (gpu_img_colormap_limits() returned 1), with the limits the GPU
+ * finds. The dispatches are recorded, and nothing waits for them. NULL on
+ * failure. */
+gpu_core_buffer *gpu_img_colormap(gpu_core_buffer *values, long colormap, long from_data,
+                                  double vmin, double vmax);
+
+/* ---- PNG ----
+ *
+ * A uint8 image of [height, width] (gray) or [height, width, 3] (RGB), with
+ * no extent of 0 and at most 1 GiB of pixels, as an 8-bit PNG file. The
+ * pixels are read, which waits for the dispatches that write them. Each
+ * function checks the image first.
+ *
+ * gpu_img_png_encode() and gpu_img_png_write() work in host memory that the
+ * core keeps from one call to the next: the pixels, the encoder's work area
+ * and, for gpu_img_png_write(), the file. It grows to the largest image so
+ * far while the three take at most 32 MiB in all; a larger image gets
+ * memory of its own, freed when the call returns. gpu_img_shutdown() frees
+ * the kept memory. When it cannot grow, the call fails with
+ * GPU_CORE_NO_MEMORY and what was kept stays as it was. The kept memory is
+ * process-wide state, as the runtime core's context is: call these
+ * functions from one thread at a time, as the rest of the core. */
+
+/* The most bytes the file of `image` can take, or -1. */
+int64_t gpu_img_png_bound(const gpu_core_buffer *image);
+
+/* Encode `image` into `out`, which has room for `size` bytes, at least
+ * gpu_img_png_bound(): the bytes written, or -1. */
+int64_t gpu_img_png_encode(gpu_core_buffer *image, void *out, int64_t size);
+
+/* Encode `image` and write the file at `path`: the bytes written, or -1. A
+ * file that is there is written over in place and then cut to its new
+ * length, not truncated first (README.md, "Design"). A failure of the file
+ * is GPU_CORE_IO, with the errno of the call that failed
+ * (gpu_core_last_error_errno()) and the path as its message. */
+int64_t gpu_img_png_write(gpu_core_buffer *image, const char *path);
+
+/* ---- gaussian_filter, correlate, convolve and zoom ----
+ *
+ * SciPy 1.13's scipy.ndimage, on a float32 image of [height, width]
+ * (README.md, "Tolerance"). Each makes a new float32 image and records its
+ * dispatches, and nothing waits for them. A message names the function
+ * ("gaussian_filter: ..."), as the binding for mruby has always raised
+ * them. */
+
+/* The mode named `name` (`len` bytes, not necessarily NUL-terminated), for
+ * the function `fn` that the message names: SciPy's names, and the same
+ * with '_' for '-' ("grid_wrap"). With `for_filter` not 0, grid-wrap is wrap
+ * and grid-constant is constant, as SciPy's filters have it. Returns the
+ * mode, or -1. */
+long gpu_img_mode_parse(const char *fn, const char *name, int64_t len, long for_filter);
+
+/* gaussian_filter(image, sigma, order, mode, cval, truncate, radius): for
+ * each axis a sigma, an order of derivative, a filter's mode and a radius,
+ * -1 for one that was not given (int(truncate * sigma + 0.5) then). An
+ * integer outside -10^9 to 10^9 is taken as the nearer of the two, as the
+ * binding for mruby reads an Integer. NULL on failure. */
+gpu_core_buffer *gpu_img_gaussian_filter(gpu_core_buffer *image, const double *sigma,
+                                         const int64_t *order, const int64_t *mode, double cval,
+                                         double truncate, const int64_t *radius);
+
+/* The checks of correlate (`convolve` 0) or convolve (1) that come before
+ * the weights are read: a kernel of kh x kw weights, the origins of the two
+ * axes, a filter's mode and cval. 0 or -1. */
+long gpu_img_correlate_check(long convolve, int64_t kh, int64_t kw, int64_t origin_y,
+                             int64_t origin_x, long mode, double cval);
+
+/* correlate or convolve with kh x kw weights given as numbers, in row-major
+ * order, which the core keeps in a buffer of its own (by content: a call
+ * with the weights of a recent one uploads nothing). NULL on failure. */
+gpu_core_buffer *gpu_img_correlate(gpu_core_buffer *image, long convolve, const double *weights,
+                                   int64_t kh, int64_t kw, int64_t origin_y, int64_t origin_x,
+                                   long mode, double cval);
+
+/* correlate or convolve with weights that are a float32 image of
+ * [rows, columns], which the shader reads as they are. NULL on failure. */
+gpu_core_buffer *gpu_img_correlate_buffer(gpu_core_buffer *image, long convolve,
+                                          gpu_core_buffer *weights, int64_t origin_y,
+                                          int64_t origin_x, long mode, double cval);
+
+/* zoom's order: 0 to 5, as SciPy, and of those 0 and 1 for now. `given` is
+ * 0 when the caller took the default, 3, which the message then says. */
+long gpu_img_zoom_order_check(int64_t order, long given);
+
+/* The image of zoom: gpu_img_image_check(), and at most 2147483647 pixels.
+ * 0 or -1. */
+long gpu_img_zoom_check(const gpu_core_buffer *image);
+
+/* The extent of `axis` of zoom's output: the image's extent times `zoom`,
+ * rounded as Python's round(). The extent, or -1. */
+int64_t gpu_img_zoom_length(const gpu_core_buffer *image, long axis, double zoom);
+
+/* zoom(image) to `height` x `width` pixels (gpu_img_zoom_length() of each
+ * axis), with `order`, a mode of zoom, `grid_mode` (0 or 1) and cval. NULL
+ * on failure. */
+gpu_core_buffer *gpu_img_zoom(gpu_core_buffer *image, int64_t height, int64_t width, long order,
+                              long mode, long grid_mode, double cval);
+
+/* =========================================================================
+ * The plan
+ *
+ * What the core decides before it dispatches gaussian_filter, correlate,
+ * convolve and zoom (src/core/ndimage.c), and what src/core/ndimage_gpu.c
+ * dispatches: SciPy's arguments and their checks, the Gaussian weights,
+ * zoom's output shape and the source pixels and weights of each output row
+ * and column, where a kernel sits, and which shader each dispatch runs,
+ * specialized how. The functions follow SciPy 1.13
+ * (scipy/ndimage/_filters.py, _interpolation.py, src/ni_filters.c,
+ * ni_interpolation.c and ni_support.c), and repeat its arithmetic in double
+ * precision. None of them allocates, and their messages do not name the
+ * function yet: the operations above put the name in front.
+ * ========================================================================= */
 
 /* ---- Boundary modes ----
  *
@@ -77,13 +275,6 @@ typedef enum gpu_img_mode {
   GPU_IMG_MODE_GRID_CONSTANT = 6
 } gpu_img_mode;
 
-/* The mode named `name` (`len` bytes, not necessarily NUL-terminated):
- * SciPy's names, and the same with '_' for '-' ("grid_wrap"). With
- * `for_filter` not 0, grid-wrap is wrap and grid-constant is constant, as
- * SciPy's filters have it. Returns the mode, or -1 with an ArgumentError
- * recorded. */
-long gpu_img_mode_parse(const char *name, long len, long for_filter);
-
 /* SciPy's name of a mode, for messages ("unknown" for another value). */
 const char *gpu_img_mode_name(long mode);
 
@@ -91,7 +282,7 @@ const char *gpu_img_mode_name(long mode);
  *
  * A pass is one dispatch of one of the shaders below, as the core plans it:
  * the shader, the values of its specialization constants, its 16 bytes of
- * push constants and its grid. The binding makes one pipeline for each
+ * push constants and its grid. The core makes one pipeline for each
  * shader and set of values, from a copy of the shader's SPIR-V with those
  * values written in (gpu_img_spirv_specialize), and records the dispatch.
  *
@@ -226,7 +417,7 @@ enum {
  * to count - 1 of the SPIR-V module `words` (`size` words), as their default
  * values: what a specialization gives the driver, for an API that takes
  * none. Each must be a 32-bit integer (OpSpecConstant). Returns 0, or -1
- * with an ArgumentError recorded. */
+ * (GPU_CORE_ARGUMENT). */
 long gpu_img_spirv_specialize(uint32_t *words, size_t size, const uint32_t *values, uint32_t count);
 
 /* ---- The limits of an image ----
@@ -239,7 +430,7 @@ long gpu_img_spirv_specialize(uint32_t *words, size_t size, const uint32_t *valu
 #define GPU_IMG_MAX_WIDTH 16777216L
 
 /* Check that a dispatch can make an output of `height` x `width` pixels, which
- * is not empty. Returns 0, or -1 with a ShapeError recorded. */
+ * is not empty. Returns 0, or -1 (GPU_CORE_SHAPE). */
 long gpu_img_size_check(long height, long width, uint32_t max_groups_x);
 
 /* The largest extent of a kernel, and the most weights it may have: each
@@ -260,8 +451,8 @@ long gpu_img_size_check(long height, long width, uint32_t max_groups_x);
  * the Gaussian itself), and the radius is `radius` when it is 0 or more,
  * else int(truncate * sigma + 0.5), as in SciPy. Returns 1 when the axis is
  * filtered, with the radius in `*radius_out`; 0 when SciPy leaves the axis
- * as it is, because sigma is 1e-15 or less; -1 with an ArgumentError
- * recorded for a sigma that is negative or not finite, an order outside 0 to
+ * as it is, because sigma is 1e-15 or less; -1 (GPU_CORE_ARGUMENT) for a
+ * sigma that is negative or not finite, an order outside 0 to
  * GPU_IMG_MAX_ORDER, a truncate that is not finite, or a radius outside 0 to
  * GPU_IMG_MAX_RADIUS. `radius` is -1 when it was not given. */
 long gpu_img_gaussian_axis(double sigma, long order, double truncate, long radius,
@@ -269,7 +460,7 @@ long gpu_img_gaussian_axis(double sigma, long order, double truncate, long radiu
 
 /* The 2 * radius + 1 weights of one pass, in the order a correlation takes
  * them: SciPy's _gaussian_kernel1d(sigma, order, radius)[::-1]. `out` has
- * room for them. Returns 0, or -1 with an ArgumentError recorded. */
+ * room for them. Returns 0, or -1 (GPU_CORE_ARGUMENT). */
 long gpu_img_gaussian_weights(double sigma, long order, long radius, double *out);
 
 /* The pass and the weights (float32 bits) of gaussian_filter along `axis`
@@ -299,8 +490,8 @@ long gpu_img_copy_pass(long height, long width, uint32_t max_groups_x, gpu_img_p
  * bits from gpu_img_correlate_weights, for the pass to leave out the taps
  * of the weights left out (GPU_IMG_FILTER_MASK); NULL when the host does not
  * have them (a GPU::SFloat kernel), and the shader tests each weight. Returns
- * 0, or -1 with an ArgumentError (origin, cval) or a ShapeError (extents,
- * the image) recorded. With a 1 x 1 image it checks the kernel and the
+ * 0, or -1: GPU_CORE_ARGUMENT for an origin or cval, GPU_CORE_SHAPE for the
+ * extents or the image. With a 1 x 1 image it checks the kernel and the
  * arguments alone. */
 long gpu_img_correlate_pass(long height, long width, long kh, long kw, long origin_y,
                             long origin_x, long convolve, long mode, double cval,
@@ -309,7 +500,7 @@ long gpu_img_correlate_pass(long height, long width, long kh, long kw, long orig
 /* `count` weights, given as double, as the float32 bits the shader reads
  * with GPU_IMG_FILTER_SKIP: a weight SciPy leaves out (|w| <= DBL_EPSILON,
  * or NaN) becomes 0, and one it keeps stays above DBL_EPSILON. Returns 0, or
- * -1 with an ArgumentError recorded for a finite weight that no float32
+ * -1 (GPU_CORE_ARGUMENT) for a finite weight that no float32
  * holds. */
 long gpu_img_correlate_weights(const double *w, long count, uint32_t *out);
 
@@ -317,7 +508,7 @@ long gpu_img_correlate_weights(const double *w, long count, uint32_t *out);
 
 /* The extent of an axis of `n` pixels zoomed by `zoom`: round(n * zoom),
  * with ties to even, as Python's round. Returns 0 with the extent in
- * `*out`, or -1 with an ArgumentError recorded for a zoom that is negative
+ * `*out`, or -1 (GPU_CORE_ARGUMENT) for a zoom that is negative
  * or not finite, or an extent above INT32_MAX. */
 long gpu_img_zoom_extent(long n, double zoom, long *out);
 

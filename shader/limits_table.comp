@@ -7,7 +7,7 @@
 // The host wrote the 256 colors (table[0..255]) when it made the buffer.
 // This writes table[256], the color of NaN, and table[257..511], the
 // thresholds of entries 1 to 255: the words that table_fill() in
-// src/colormap.c writes for limits the caller gave. thresholds.glsl has the
+// src/core/colormap.c writes for limits the caller gave. thresholds.glsl has the
 // arithmetic, on integers, and gives the host's words bit for bit.
 
 layout(local_size_x = 64) in;

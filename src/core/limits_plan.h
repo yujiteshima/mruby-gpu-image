@@ -1,7 +1,7 @@
 /* limits_plan.h -- how shader/limits.comp reduces an array to its limits.
  *
- * Plain C: no mruby and no GPU here. src/colormap.c records the dispatches
- * this plans.
+ * Plain C: no mruby and no GPU here. colormap.c records the dispatches this
+ * plans.
  *
  * One dispatch of limits.comp reduces every IMAGE_LIMITS_PER_GROUP elements
  * to one pair (the smallest and the largest), and the next dispatch reduces

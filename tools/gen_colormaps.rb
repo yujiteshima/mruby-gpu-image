@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
-# Write src/colormap_data.h from matplotlib's colormap tables.
+# Write src/core/colormap_data.h from matplotlib's colormap tables.
 #
 #   curl -fsSLO https://raw.githubusercontent.com/matplotlib/matplotlib/v3.10.0/lib/matplotlib/_cm_listed.py
-#   ruby tools/gen_colormaps.rb _cm_listed.py > src/colormap_data.h
+#   ruby tools/gen_colormaps.rb _cm_listed.py > src/core/colormap_data.h
 #
 # The file is read as text, not run. Each table has 256 rows of three floats
 # in 0..1. A byte is the float times 255, cut off, which is what matplotlib

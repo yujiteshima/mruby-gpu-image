@@ -19,7 +19,7 @@
  */
 #define _POSIX_C_SOURCE 199309L
 #define PNG_ENCODER_ONLY
-#include "../src/png.c"
+#include "../src/core/png.c"
 
 #include <stdio.h>
 #include <stdlib.h>
