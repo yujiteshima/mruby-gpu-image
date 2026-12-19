@@ -9,4 +9,4 @@ exclude = ["src/*.c", "tools/*.c"]    # the binding for mruby and the host tools
 
 [dependencies]
 gpu_runtime = { git = "https://github.com/yujiteshima/mruby-gpu-runtime" }
-gpu_narray = { git = "https://github.com/yujiteshima/mruby-gpu-narray", ref = "yujiteshima/narray-spinel-mrbgpu-79" }
+gpu_narray = { git = "https://github.com/yujiteshima/mruby-gpu-narray" }
