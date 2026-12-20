@@ -39,3 +39,28 @@ bytes written: 85372
 the file's size: 85372
 CRC-32 of the file: 3225060982
 the same file as with vmin 0 and vmax 250: true
+== read_png: the reference images
+gray16: GPU::UInt8 [16, 16], round-trip: true
+rgb16: GPU::UInt8 [16, 16, 3], round-trip: true
+noise32: GPU::UInt8 [32, 32], round-trip: true
+flat: GPU::UInt8 [64, 512], round-trip: true
+gray1: GPU::UInt8 [1, 1], round-trip: true
+rgb1: GPU::UInt8 [1, 1, 3], round-trip: true
+viridis_ramp: GPU::UInt8 [16, 256, 3], round-trip: true
+rings: GPU::UInt8 [200, 200], round-trip: true
+wave: GPU::UInt8 [120, 160], round-trip: true
+viridis_rings: GPU::UInt8 [160, 160, 3], round-trip: true
+== read_png: Example 1 round-trip
+example1_frame shape: [480, 640]
+example1_frame round-trip: true
+example1_lowpass shape: [256, 256, 3]
+example1_lowpass round-trip: true
+== read_png: dynamic Huffman RGBA (5 filters, multi-IDAT, ancillary + PLTE)
+rgba16_dyn class: GPU::UInt8
+rgba16_dyn shape: [16, 16, 4]
+rgba16_dyn pixels match: true
+== read_png: multi-block DEFLATE RGB with Average filter
+rgb16x8_avg shape: [8, 16, 3]
+rgb16x8_avg pixels match: true
+== read_png: GPU pipeline integration
+cast and colormap shape: [16, 16, 3]

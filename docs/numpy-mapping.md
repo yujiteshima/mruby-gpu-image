@@ -28,7 +28,7 @@ Every function below but `correlate` and `convolve` is also a method of the arra
 | `Normalize(3, 3)(a)` is 0 everywhere | `GPU::Image.colormap(a, vmin: 3, vmax: 3)` | Every value gets the first color, NaN and infinity too, as in matplotlib. |
 | `LogNorm`, `PowerNorm`, ... | not available | Scale the array first, with mruby-gpu-narray. |
 
-## PNG output
+## PNG I/O
 
 | Python | mruby-gpu-image | Notes |
 |---|---|---|
@@ -39,8 +39,9 @@ Every function below but `correlate` and `convolve` is also a method of the arra
 | `matplotlib.pyplot.imsave('out.png', gray, cmap='gray', vmin=0, vmax=255)` | `GPU::Image.write_png("out.png", gray)` | A uint8 array is written as it is, with no colormap. |
 | `buf = io.BytesIO(); Image.fromarray(rgb).save(buf, format='png'); buf.getvalue()` | `GPU::Image.encode_png(rgb)` | The file's bytes, as a `String`. |
 | `cv2.imencode('.png', bgr)[1].tobytes()` | `GPU::Image.encode_png(rgb)` | OpenCV's channel order is BGR; this gem's is RGB. |
-| `Image.fromarray(rgba).save(...)`, 16-bit images | not available | Only 8-bit gray and RGB. |
-| `Image.open('in.png')`, `matplotlib.pyplot.imread` | not available | The gem writes PNG files and does not read them. |
+| `numpy.asarray(Image.open('in.png'))` | `GPU::Image.read_png("in.png")` | Decodes non-interlaced 8-bit grayscale (`[height, width]`), RGB (`[height, width, 3]`) and RGBA (`[height, width, 4]`) PNGs directly into a `GPU::UInt8` array, without zlib or libpng. |
+| `matplotlib.pyplot.imread('in.png')` | `GPU::SFloat.cast(GPU::Image.read_png("in.png")) / 255.0` | `imread` returns float32 in `[0, 1]`; `read_png` returns `GPU::UInt8` in `0..255`. |
+| `Image.fromarray(rgba).save(...)`, 16-bit / indexed / interlaced PNGs | not available | `write_png`/`encode_png` support 8-bit gray and RGB; `read_png` supports non-interlaced 8-bit gray, RGB and RGBA. |
 
 The files differ from Pillow's in size, not in content: Pillow compresses with zlib's dynamic Huffman codes, this gem with the fixed ones (see the README, "Design"). Every PNG reader shows the same pixels.
 

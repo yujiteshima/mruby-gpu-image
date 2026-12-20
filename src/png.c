@@ -1,5 +1,5 @@
-/* png.c -- GPU::Image.encode_png and GPU::Image.write_png: the binding for
- * mruby of the core's PNG (src/core/png.c).
+/* png.c -- GPU::Image.encode_png, GPU::Image.write_png and GPU::Image.read_png:
+ * the binding for mruby of the core's PNG (src/core/png.c, src/core/png_read.c).
  *
  * The file of encode_png is a String, made with room for the most bytes the
  * file can take and cut to its length.
@@ -8,6 +8,21 @@
 #include <mruby/error.h>
 #include <errno.h>
 #include <string.h>
+
+static void raise_png_io_or_last(mrb_state *mrb, const char *path) {
+  if (gpu_core_last_error_kind() == GPU_CORE_IO) {
+    /* Errno::ENOENT and the like where the build has them (mruby-errno);
+     * a RuntimeError with the same words otherwise, as write_png has always
+     * raised. The path is this one, which the core's record may have cut. */
+    int err = (int)gpu_core_last_error_errno();
+    if (mrb_class_defined(mrb, "SystemCallError")) {
+      errno = err;
+      mrb_sys_fail(mrb, path);
+    }
+    mrb_raisef(mrb, E_RUNTIME_ERROR, "%s - %s", strerror(err), path);
+  }
+  gpu_mrb_raise_last(mrb);
+}
 
 mrb_value image_encode_png(mrb_state *mrb, mrb_value self) {
   mrb_value img, out;
@@ -37,17 +52,21 @@ mrb_value image_write_png(mrb_state *mrb, mrb_value self) {
   len = gpu_img_png_write(buf, path);
   if (len >= 0) return mrb_int_value(mrb, (mrb_int)len);
 
-  if (gpu_core_last_error_kind() == GPU_CORE_IO) {
-    /* Errno::ENOENT and the like where the build has them (mruby-errno);
-     * a RuntimeError with the same words otherwise, as write_png has always
-     * raised. The path is this one, which the core's record may have cut. */
-    int err = (int)gpu_core_last_error_errno();
-    if (mrb_class_defined(mrb, "SystemCallError")) {
-      errno = err;
-      mrb_sys_fail(mrb, path);
-    }
-    mrb_raisef(mrb, E_RUNTIME_ERROR, "%s - %s", strerror(err), path);
-  }
-  gpu_mrb_raise_last(mrb);
+  raise_png_io_or_last(mrb, path);
+  return mrb_nil_value();   /* not reached */
+}
+
+mrb_value image_read_png(mrb_state *mrb, mrb_value self) {
+  const char *path;
+  struct RClass *uint8;
+  gpu_rt_buffer *dst;
+
+  mrb_get_args(mrb, "z", &path);
+  uint8 = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "UInt8");
+  gpu_mrb_collect_for(mrb);
+  dst = gpu_img_png_read(path);
+  if (dst) return gpu_rt_buffer_wrap(mrb, uint8, dst);
+
+  raise_png_io_or_last(mrb, path);
   return mrb_nil_value();   /* not reached */
 }

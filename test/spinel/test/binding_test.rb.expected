@@ -21,6 +21,9 @@ ArgumentError: zoom: unknown mode "sideways" (the modes are reflect, constant, n
 true
 true
 true
+true
+true
+true
 -1
 true
 == a result is an array with its own buffer, and a copy has none

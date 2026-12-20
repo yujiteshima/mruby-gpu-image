@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/yujiteshima/mruby-gpu-image/actions/workflows/ci.yml/badge.svg)](https://github.com/yujiteshima/mruby-gpu-image/actions/workflows/ci.yml)
 
-> **Image processing for mruby on the GPU: a small part of scipy.ndimage, plus colormaps and PNG output.**
+> **Image processing for mruby on the GPU: a small part of scipy.ndimage, plus colormaps and PNG I/O.**
 
-🚧 **Work in progress**, as part of the Ruby Association Grant 2026 project "Expanding GPU computing libraries for mruby" ([selection result](https://www.ruby.or.jp/en/news/20261102)). Colormaps, PNG output, `gaussian_filter`, `zoom` and small convolutions work today.
+🚧 **Work in progress**, as part of the Ruby Association Grant 2026 project "Expanding GPU computing libraries for mruby" ([selection result](https://www.ruby.or.jp/en/news/20261102)). Colormaps, PNG I/O, `gaussian_filter`, `zoom` and small convolutions work today.
 
 ```ruby
 f    = GPU::SFloat.new(256).seq
@@ -18,7 +18,7 @@ grid.colormap.write_png("grid.png")              # the same as the two calls abo
 
 [examples/colormap_png.rb](examples/colormap_png.rb) is this, with fixed limits and another colormap.
 
-It builds on [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime) (the Vulkan core) and [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray) (the arrays). Like the other GPU gems, it links only against the Vulkan loader: the shaders are written for this gem instead of pulling in a large library such as OpenCV, and the PNG encoder is part of the gem, so there is no zlib or libpng to install.
+It builds on [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime) (the Vulkan core) and [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray) (the arrays). Like the other GPU gems, it links only against the Vulkan loader: the shaders are written for this gem instead of pulling in a large library such as OpenCV, and the PNG encoder and decoder are part of the gem, so there is no zlib or libpng to install.
 
 ## What works today
 
@@ -28,6 +28,7 @@ It builds on [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtim
 | `GPU::Image.colormaps` | the names: `[:gray, :viridis, :magma, :inferno, :plasma]` |
 | `GPU::Image.write_png(path, img)` | writes a `GPU::UInt8` of shape `[height, width]` (gray) or `[height, width, 3]` (RGB) as a PNG file, and returns the number of bytes written |
 | `GPU::Image.encode_png(img)` | the same file as a `String`, for a socket or an HTTP response |
+| `GPU::Image.read_png(path)` | reads a non-interlaced 8-bit PNG file into a `GPU::UInt8` of shape `[height, width]` (gray), `[height, width, 3]` (RGB) or `[height, width, 4]` (RGBA) |
 | `GPU::Image.gaussian_filter(a, sigma, order: 0, mode: :reflect, cval: 0.0, truncate: 4.0, radius: nil)` | SciPy's `gaussian_filter` of a `GPU::SFloat` of shape `[height, width]`: a new `GPU::SFloat` of that shape |
 | `GPU::Image.zoom(a, zoom, order: 3, mode: :constant, cval: 0.0, grid_mode: false)` | SciPy's `zoom`, with `order: 0` (nearest) or `order: 1` (linear) for now |
 | `GPU::Image.correlate(a, weights, mode: :reflect, cval: 0.0, origin: 0)` | SciPy's `correlate` with a small kernel: nested Arrays or a `GPU::SFloat` |
@@ -75,16 +76,25 @@ An image may have at most `GPU.info[:max_workgroups] * 256` pixels, which is wha
 
 Errors: `TypeError` for anything but a `GPU::SFloat`, `GPU::ShapeError` unless it has two dimensions, `ArgumentError` for an unknown name.
 
-### `write_png` and `encode_png`
+### `write_png`, `encode_png` and `read_png`
 
 ```ruby
 GPU::Image.write_png("out.png", rgb)    # => 13175, the bytes written
 png = GPU::Image.encode_png(rgb)        # => the same bytes, as a String
+img = GPU::Image.read_png("out.png")    # => GPU::UInt8 of shape [height, width, 3]
 ```
 
-The file is an 8-bit grayscale PNG for the shape `[height, width]`, and an 8-bit RGB PNG for `[height, width, 3]`. An existing file is replaced.
+`write_png` and `encode_png` produce an 8-bit grayscale PNG for the shape `[height, width]`, and an 8-bit RGB PNG for `[height, width, 3]`. An existing file is replaced.
 
-Two limits to know:
+`read_png` decodes a non-interlaced 8-bit PNG file directly into a new `GPU::UInt8` array without zlib or libpng:
+
+- Color type 0 (8-bit grayscale) → `[height, width]`
+- Color type 2 (8-bit truecolor RGB) → `[height, width, 3]`
+- Color type 6 (8-bit truecolor + alpha RGBA) → `[height, width, 4]`
+
+It verifies the PNG signature, every chunk's CRC-32, the zlib header and Adler-32 checksum, and supports stored, fixed Huffman and dynamic Huffman DEFLATE blocks, multiple consecutive `IDAT` chunks, all five PNG scanline filters (None, Sub, Up, Average and Paeth), and skipping ancillary chunks (plus optional `PLTE` on RGB/RGBA). Unsupported formats (interlaced Adam7, bit depths other than 8, indexed palette or grayscale+alpha color types, unknown critical chunks) and corrupt or truncated files raise `ArgumentError`. A file that cannot be opened or read raises `SystemCallError` (`Errno::ENOENT`, ...) in a build with mruby-errno, and `RuntimeError` otherwise. Non-String paths raise `TypeError`, and paths containing a NUL byte raise `ArgumentError`.
+
+Two limits to know for output:
 
 - **A failed write can leave a damaged file.** `write_png` writes the new bytes over the old file and then cuts the file to their length, so if the write fails (a full disk, say), what is left is the start of the new PNG and perhaps the end of the old one, and the earlier file is gone. A program that reads the file while `write_png` rewrites it can likewise see the new start and the old end. It does not write to a temporary file and rename it, because the path may be something that must not be replaced, such as `/dev/stdout` or a FIFO. A program that needs the old file to survive can write to another name and rename it.
 - **Where mruby limits the length of a String, `encode_png` cannot return a large file.** mruby caps a String at 1 MiB by default (`MRB_STR_LENGTH_MAX`) on every platform but Linux, macOS, FreeBSD and OpenBSD. `encode_png` makes one String, as long as the largest file the image can give: its rows with a filter byte each (`raw` bytes), an eighth of that again, and 73 bytes. There it raises `ArgumentError` ("string too long") above about 932,000 bytes of `raw`, which is about 557×557 RGB or 964×964 gray. Build mruby with a larger `MRB_STR_LENGTH_MAX`, or 0 for no cap, to lift it. `write_png` makes no String, so it has no such limit.
@@ -347,7 +357,7 @@ On the M6, `gaussian_filter` takes about 16 µs plus 0.9 µs per tap of its two 
 
 The C is in two layers, as mruby-gpu-runtime's [docs/spinel.md](https://github.com/yujiteshima/mruby-gpu-runtime/blob/main/docs/spinel.md) describes them, so that the same code can serve the binding for Spinel too.
 
-- **The core**, [src/core/](src/core/) and its header [gpu_image_core.h](src/core/gpu_image_core.h): plain C with no mruby header, on the runtime's core ([gpu_core.h](src/core/gpu_core.h), a copy of the runtime's). It has the colormap (the names, the limits, the tables and the dispatches), PNG (the bytes a file needs at most, the file encoded into the caller's memory, and the file written to a path), and `gaussian_filter`, `correlate`, `convolve` and `zoom` (SciPy's rules, the plan of each pass, the kept pipelines and buffers, and the dispatches). It takes plain types and buffers, and reports a failure as a value, with the reason in the runtime's last-error record. The messages are the ones the gem has always raised. The core turns off the contraction of floating-point expressions, so that its float64 arithmetic is the same in every build.
+- **The core**, [src/core/](src/core/) and its header [gpu_image_core.h](src/core/gpu_image_core.h): plain C with no mruby header, on the runtime's core ([gpu_core.h](src/core/gpu_core.h), a copy of the runtime's). It has the colormap (the names, the limits, the tables and the dispatches), PNG (the bytes a file needs at most, encoding to memory or a path, and decoding from memory or a path), and `gaussian_filter`, `correlate`, `convolve` and `zoom` (SciPy's rules, the plan of each pass, the kept pipelines and buffers, and the dispatches). It takes plain types and buffers, and reports a failure as a value, with the reason in the runtime's last-error record. The messages are the ones the gem has always raised. The core turns off the contraction of floating-point expressions, so that its float64 arithmetic is the same in every build.
 - **The binding for mruby**, the C files in [src/](src/): it reads the Ruby arguments, calls the core's checks in the order it reads them, raises what the core reports with `gpu_mrb_raise_last()`, and wraps the buffers the core makes in `GPU::SFloat` and `GPU::UInt8`.
 
 What stays in the binding is what needs Ruby: a Symbol or a String for a name, Integers and Floats and their `TypeError`s, keywords, one value or an Array of two for the two axes, nested Arrays of weights, the class of a wrong argument in a message (and the hint to `GPU::SFloat.cast`), the class of the result, and the String of `encode_png`. Two checks of the colormap are made by the binding as well, because their messages print a Float as mruby prints one: a limit that no float32 holds, and `vmin` above `vmax`. So is the `ArgumentError` for a negative `radius:` of `gaussian_filter`, which prints the Integer as it was given, and the `RuntimeError` of `write_png` in a build without mruby-errno.
@@ -357,7 +367,7 @@ What stays in the binding is what needs Ruby: a Symbol or a String for a name, I
 ### What is fixed, and what is open
 
 - The input of `colormap` is float32 with two dimensions. Other dtypes and shapes can be allowed later.
-- Reversed colormaps (`viridis_r`), a `bad:` color for NaN, RGBA and 16-bit PNGs, and reading PNG files are not there.
+- Reversed colormaps (`viridis_r`), a `bad:` color for NaN, writing RGBA PNGs, and 16-bit, indexed or interlaced PNGs are not there.
 - The filters and `zoom` take float32 with two dimensions. `GPU::UInt8` in and out, as SciPy does it, and more dimensions can come later.
 - `zoom` with `order:` 2 to 5 (B-splines, with SciPy's prefilter), and scipy.ndimage's other functions (`uniform_filter`, `median_filter`, `shift`, `rotate`, `affine_transform`, ...) are not there.
 - On the Raspberry Pi 5, a kernel of more than one row and one column is slow in two cases, because its unrolled code does not fit in 4 threads and V3D's compiler rolls the loops up again. With a `GPU::SFloat` kernel the shader tests each weight as it runs, and `convolve(frame, 5x5)` takes 69 ms with one, against 10 ms with an Array; the host could make the mask from the kernel only by reading it back, which would end the batch. In mode `constant` each tap is tested against the edge, and `correlate` 3 × 3 takes 23.7 ms and `convolve` 5 × 5 69 ms. Splitting such a kernel into rows, each a pass of one row, may fit.

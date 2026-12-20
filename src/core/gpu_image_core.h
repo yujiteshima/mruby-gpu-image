@@ -68,9 +68,13 @@ extern "C" {
 
 /* ---- API version ----
  *
- * The version of this header. The rules are those of GPU_CORE_API_VERSION. */
+ * The version of this header. The rules are those of GPU_CORE_API_VERSION.
+ *
+ *   0.1  initial core: colormap, PNG encode/write, gaussian_filter, correlate,
+ *        convolve and zoom
+ *   0.2  PNG decode/read: gpu_img_png_decode, gpu_img_png_read */
 #define GPU_IMG_API_VERSION_MAJOR 0
-#define GPU_IMG_API_VERSION_MINOR 1
+#define GPU_IMG_API_VERSION_MINOR 2
 #define GPU_IMG_API_VERSION ((GPU_IMG_API_VERSION_MAJOR << 16) | GPU_IMG_API_VERSION_MINOR)
 
 long gpu_img_api_version(void);
@@ -172,6 +176,21 @@ int64_t gpu_img_png_encode(gpu_core_buffer *image, void *out, int64_t size);
  * is GPU_CORE_IO, with the errno of the call that failed
  * (gpu_core_last_error_errno()) and the path as its message. */
 int64_t gpu_img_png_write(gpu_core_buffer *image, const char *path);
+
+/* Decode a PNG image from `size` bytes at `data` into a new uint8 buffer:
+ * [height, width] for 8-bit grayscale (color type 0), [height, width, 3]
+ * for 8-bit RGB (color type 2), or [height, width, 4] for 8-bit RGBA
+ * (color type 6). Non-interlaced only. NULL on failure (GPU_CORE_ARGUMENT
+ * for corrupt, truncated or unsupported PNG data, GPU_CORE_NO_MEMORY when
+ * host memory cannot be allocated, or a device error). */
+gpu_core_buffer *gpu_img_png_decode(const void *data, int64_t size);
+
+/* Read and decode the PNG file at `path` into a new uint8 buffer, as
+ * gpu_img_png_decode(). A failure opening or reading the file is
+ * GPU_CORE_IO, with the errno of the call that failed
+ * (gpu_core_last_error_errno()) and the path as its message. NULL on
+ * failure. */
+gpu_core_buffer *gpu_img_png_read(const char *path);
 
 /* ---- gaussian_filter, correlate, convolve and zoom ----
  *
