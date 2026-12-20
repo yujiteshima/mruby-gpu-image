@@ -124,7 +124,7 @@ Where this differs from SciPy:
 - A negative or non-finite sigma, an `order` outside 0 to 32 and a radius outside 0 to 32767 raise `ArgumentError`. SciPy skips an axis whose sigma is negative.
 - `cval` and the weights, the Gaussian's too, must fit in float32 (±3.4e38); NaN and infinity are fine. SciPy computes with float64 weights.
 - An image may have at most 65,535 rows, 16,777,215 columns (and at most `GPU.info[:max_workgroups]` × 64) and 2³¹ − 1 pixels, and a kernel at most 65,535 weights on a side and 16,777,216 in all. More raises `GPU::ShapeError` before anything is recorded.
-- An image, the result, `gaussian_filter`'s intermediate image and `zoom`'s table (16 bytes for each output row and column) must each also fit in one storage buffer of the device. Vulkan guarantees 128 MiB, 33,554,432 float32 pixels, and MoltenVK on an Apple M6 allows 2³² − 1 bytes. mruby-gpu-runtime does not report a device's limit yet, so nothing checks it, and past it the result is undefined.
+- An image, the result, `gaussian_filter`'s intermediate image and `zoom`'s table (16 bytes for each output row and column) must each also fit in one storage buffer of the device. Vulkan guarantees 128 MiB, 33,554,432 float32 pixels, and MoltenVK on an Apple M6 allows 2³² − 1 bytes. `mruby-gpu-image` does not call `gpu_core_max_storage_buffer_size()` yet, so nothing checks it, and past it the result is undefined.
 
 `gaussian_filter` records two dispatches, one for each axis (one when an axis is left alone, and a copy when both are), and `zoom`, `correlate` and `convolve` record one. None of them reads anything back: the result waits in the batch, as mruby-gpu-narray's results do. The weights of the last kernels and the tables of the last zooms stay on the GPU, so a call with the same arguments as a recent one, as for each frame of a video, uploads nothing.
 
@@ -363,6 +363,8 @@ What stays in the binding is what needs Ruby: a Symbol or a String for a name, I
 - On the Raspberry Pi 5, a kernel of more than one row and one column is slow in two cases, because its unrolled code does not fit in 4 threads and V3D's compiler rolls the loops up again. With a `GPU::SFloat` kernel the shader tests each weight as it runs, and `convolve(frame, 5x5)` takes 69 ms with one, against 10 ms with an Array; the host could make the mask from the kernel only by reading it back, which would end the batch. In mode `constant` each tap is tested against the edge, and `correlate` 3 × 3 takes 23.7 ms and `convolve` 5 × 5 69 ms. Splitting such a kernel into rows, each a pass of one row, may fit.
 - `zoom` with `order: 1` runs 2 threads on V3D (51 temporaries), and a kernel larger than the image, which loops with the general fold, also 2.
 - The loop over a kernel of more than one row and one column (more than 64 weights, or larger than the image) divides each tap's index to find its row and column.
+- Draft PR [#16](https://github.com/yujiteshima/mruby-gpu-image/pull/16) addresses those three V3D shader cases (not part of 0.1.0; Raspberry Pi 5 benchmarking is still pending).
+- The core holds process-wide state and is single-threaded: it is not for use from several threads at once.
 
 ## Requirements
 
@@ -435,8 +437,13 @@ It prints the number of pairs it compared and exits with 1 if a table differs. C
 
 ## Verified on
 
-- **macOS**, Apple M-series GPU through MoltenVK: the tests pass on mruby 3.4.0 and 4.0.0.
-- **Raspberry Pi 5**, V3D 7.1.10.2 through Mesa's V3DV, Ubuntu with Linux 6.8: the tests pass on mruby 4.0.0, and so do 1,000 random cases against SciPy.
+- **macOS**, Apple M-series GPU through MoltenVK: the tests pass on mruby 3.4.0 and 4.0.0; 1,500 random cases against SciPy and `tools/bench_ndimage.rb` were measured on an Apple M6.
+- **Raspberry Pi 5**, V3D 7.1.10.2 through Mesa's V3DV, Ubuntu with Linux 6.8: the tests pass on mruby 4.0.0, and so do 1,000 random cases against SciPy; PNG and filter timings above were measured here.
+- **Linux x86-64 and arm64** (Ubuntu 24.04) with Mesa lavapipe (CI): mruby 3.4.0 and 4.0.0, `spin test`, core-alone builds (`gcc` and `clang`), and `GPU_CORE_GC_STRESS=1`.
+
+Not yet verified on NVIDIA Jetson or GTX 1080 Ti.
+
+Changes are recorded in [CHANGELOG.md](CHANGELOG.md), and the draft `mruby/mgem-list` entry and release steps are in [docs/mgem-list.md](docs/mgem-list.md).
 
 Progress is tracked in the [GitHub Project](https://github.com/users/yujiteshima/projects/3).
 
