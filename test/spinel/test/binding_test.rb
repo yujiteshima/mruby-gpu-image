@@ -57,6 +57,12 @@ len = GPU::ImageNative.gpu_img_png_encode(img.handle, buf, bound)
 puts len > 0 && len <= bound
 puts buf.get_string(0, len) == img.encode_png
 puts buf.get_string(0, len).bytesize == len
+decoded_h = GPU::ImageNative.gpu_img_png_decode(buf, len)
+decoded = GPU::NArray.wrap(GPU::UInt8, decoded_h)
+puts decoded.shape == img.shape && decoded.to_a == img.to_a
+bad_h = GPU::ImageNative.gpu_img_png_decode(buf, 4)
+puts bad_h == nil
+puts GPU::Native.gpu_core_last_error_kind == GPU::Native::GPU_CORE_ARGUMENT
 puts GPU::ImageNative.gpu_img_png_encode(img.handle, buf, 10)
 puts GPU::Native.gpu_core_last_error_kind == GPU::Native::GPU_CORE_ARGUMENT
 

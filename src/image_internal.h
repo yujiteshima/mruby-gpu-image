@@ -56,5 +56,7 @@ mrb_value image_convolve(mrb_state *mrb, mrb_value self);
 mrb_value image_encode_png(mrb_state *mrb, mrb_value self);
 /* GPU::Image.write_png(path, img) */
 mrb_value image_write_png(mrb_state *mrb, mrb_value self);
+/* GPU::Image.read_png(path) */
+mrb_value image_read_png(mrb_state *mrb, mrb_value self);
 
 #endif

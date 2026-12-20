@@ -38,6 +38,27 @@ write_png with a NUL in the path: ArgumentError: string contains null byte
 write_png(path, GPU::SFloat): TypeError: the image must be a GPU::UInt8, got GPU::SFloat (float32)
 write_png(path, [2, 2, 2]): GPU::ShapeError: the image must be [height, width] (gray) or [height, width, 3] (RGB), with no extent of 0, got shape [2, 2, 2]
 GPU::UInt8#write_png to a missing directory: Errno::ENOENT: No such file or directory - /nonexistent-dir/x.png
+== read_png
+read_png missing file: Errno::ENOENT: No such file or directory - /nonexistent-dir/x.png
+read_png(1): TypeError: Integer cannot be converted to String
+read_png(nil): TypeError: nil cannot be converted to String
+read_png(:x): TypeError: Symbol cannot be converted to String
+read_png with a NUL in the path: ArgumentError: string contains null byte
+read_png empty file: ArgumentError: read_png: invalid PNG signature
+read_png bad signature: ArgumentError: read_png: invalid PNG signature
+read_png truncated header: ArgumentError: read_png: truncated PNG chunk
+read_png missing IEND: ArgumentError: read_png: truncated PNG (missing IEND chunk)
+read_png bad CRC: ArgumentError: read_png: bad CRC in IDAT chunk
+read_png bad Adler-32: ArgumentError: read_png: bad Adler-32 checksum
+read_png bad zlib header: ArgumentError: read_png: invalid zlib header checksum
+read_png zlib FDICT: ArgumentError: read_png: zlib preset dictionary is not supported
+read_png bad filter byte: ArgumentError: read_png: invalid PNG filter type 5 on row 0
+read_png 16-bit depth: ArgumentError: read_png: unsupported bit depth 16 (only 8-bit PNG is supported)
+read_png interlaced: ArgumentError: read_png: interlaced PNG (method 1) is not supported
+read_png indexed color type: ArgumentError: read_png: unsupported color type 3 (only 8-bit grayscale, RGB and RGBA are supported)
+read_png gray+alpha color type: ArgumentError: read_png: unsupported color type 4 (only 8-bit grayscale, RGB and RGBA are supported)
+read_png unknown critical chunk: ArgumentError: read_png: unsupported critical chunk FOOB
+read_png huge dimensions: ArgumentError: read_png: image 100000 x 100000 (4 channels) exceeds maximum size
 == gaussian_filter
 nil: TypeError: the image must be a GPU::SFloat, got NilClass
 GPU::UInt8: TypeError: gaussian_filter: the image must be a GPU::SFloat, got GPU::UInt8 (uint8); GPU::SFloat.cast(image) converts it on the GPU

@@ -36,7 +36,7 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module ImageNative
     # The version of gpu_image_core.h that this file was written against.
-    ffi_const :GPU_IMG_API_VERSION, 1    # (0 << 16) | 1
+    ffi_const :GPU_IMG_API_VERSION, 2    # (0 << 16) | 2
     ffi_func :gpu_img_api_version, [], :long
     ffi_func :gpu_img_check_core,  [], :long
     ffi_func :gpu_img_shutdown,    [], :void
@@ -58,6 +58,8 @@ module GPU
     ffi_func :gpu_img_png_bound,  [:ptr], :int64
     ffi_func :gpu_img_png_encode, [:ptr, :ptr, :int64], :int64
     ffi_func :gpu_img_png_write,  [:ptr, :str], :int64
+    ffi_func :gpu_img_png_decode, [:ptr, :int64], :ptr
+    ffi_func :gpu_img_png_read,   [:str], :ptr
 
     # gaussian_filter, correlate, convolve and zoom. Two values, one for each
     # axis, are an Array of two.
@@ -150,17 +152,39 @@ module GPU
     # path, over a file that is there; the bytes written.
     def self.write_png(path, img)
       # mrb_get_args "z": a String without NUL, read before the image.
-      raise TypeError, "#{value_name(path)} cannot be converted to String" unless path.is_a?(String)
-      raise ArgumentError, "string contains null byte" if path.include?("\0")
-      src = array_arg(img, GPU::Native::GPU_CORE_DTYPE_UINT8, "UInt8", "the image")
-      len = GPU::ImageNative.gpu_img_png_write(src, path)
-      return len if len >= 0
-      if GPU::Native.gpu_core_last_error_kind == GPU::Native::GPU_CORE_IO
-        # Errno::ENOENT and the like, with this path, as the binding for
-        # mruby raises them: the core's record may have cut the path.
-        raise SystemCallError.new(path, GPU::Native.gpu_core_last_error_errno)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        src = array_arg(img, GPU::Native::GPU_CORE_DTYPE_UINT8, "UInt8", "the image")
+        len = GPU::ImageNative.gpu_img_png_write(src, path)
+        return len if len >= 0
+        if GPU::Native.gpu_core_last_error_kind == GPU::Native::GPU_CORE_IO
+          # Errno::ENOENT and the like, with this path, as the binding for
+          # mruby raises them: the core's record may have cut the path.
+          raise SystemCallError.new(path, GPU::Native.gpu_core_last_error_errno)
+        end
+        GPU.raise_last
+      else
+        raise TypeError, "#{value_name(path)} cannot be converted to String"
       end
-      GPU.raise_last
+    end
+
+    # GPU::Image.read_png(path) -> GPU::UInt8: decode an 8-bit grayscale
+    # ([height, width]), RGB ([height, width, 3]), or RGBA ([height, width, 4])
+    # PNG file into a new GPU::UInt8 array.
+    def self.read_png(path)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        handle = GPU::ImageNative.gpu_img_png_read(path)
+        if handle == nil
+          if GPU::Native.gpu_core_last_error_kind == GPU::Native::GPU_CORE_IO
+            raise SystemCallError.new(path, GPU::Native.gpu_core_last_error_errno)
+          end
+          GPU.raise_last
+        end
+        GPU::NArray.wrap(GPU::UInt8, handle)
+      else
+        raise TypeError, "#{value_name(path)} cannot be converted to String"
+      end
     end
 
     # GPU::Image.gaussian_filter(image, sigma, order: 0, mode: :reflect,

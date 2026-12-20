@@ -252,6 +252,312 @@ else
   assert_raise("write_png without an image -> ArgumentError", ArgumentError) { GPU::Image.write_png(out_path) }
   assert_true("a rejected write_png writes no file", !File.exist?(out_path))
 
+  # ---- read_png: round-trip all reference images ----
+  references.each do |name, img|
+    got = GPU::Image.read_png("#{REFERENCE}/#{name}.png")
+    assert_true("read_png(#{name}) returns a GPU::UInt8", got.class == GPU::UInt8, got.class.to_s)
+    assert_equal("read_png(#{name}) shape", img.shape, got.shape)
+    assert_true("read_png(#{name}) pixels match", got.to_a == img.to_a)
+    assert_true("read_png(#{name}).encode_png matches reference",
+                got.encode_png == read_file("#{REFERENCE}/#{name}.png"))
+  end
+
+  # ---- read_png: write_png round-trip on odd dimensions ----
+  [[1, 1], [1, 7], [7, 1], [13, 17]].each do |h, w|
+    g_vals = Array.new(h * w) { |i| (i * 37 + 13) & 255 }
+    g_img = uint8([h, w], g_vals)
+    GPU::Image.write_png(out_path, g_img)
+    g_got = GPU::Image.read_png(out_path)
+    assert_equal("read_png gray [#{h}, #{w}] shape", [h, w], g_got.shape)
+    assert_true("read_png gray [#{h}, #{w}] pixels", bytes(g_got) == g_vals)
+
+    c_vals = Array.new(h * w * 3) { |i| (i * 53 + 7) & 255 }
+    c_img = uint8([h, w, 3], c_vals)
+    GPU::Image.write_png(out_path, c_img)
+    c_got = GPU::Image.read_png(out_path)
+    assert_equal("read_png RGB [#{h}, #{w}, 3] shape", [h, w, 3], c_got.shape)
+    assert_true("read_png RGB [#{h}, #{w}, 3] pixels", bytes(c_got) == c_vals)
+  end
+  File.delete(out_path)
+
+  # ---- read_png: pure-Ruby PNG fixture helpers for all 5 filters & errors ----
+  png_crc_table = Array.new(256) do |n|
+    c = n
+    8.times { c = (c & 1) == 1 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1) }
+    c
+  end
+  png_crc32 = lambda do |str|
+    crc = 0xFFFFFFFF
+    str.bytes.each { |b| crc = png_crc_table[(crc ^ b) & 0xFF] ^ (crc >> 8) }
+    crc ^ 0xFFFFFFFF
+  end
+  png_adler32 = lambda do |str|
+    s1 = 1
+    s2 = 0
+    str.bytes.each do |b|
+      s1 = (s1 + b) % 65521
+      s2 = (s2 + s1) % 65521
+    end
+    (s2 << 16) | s1
+  end
+  png_chunk = lambda do |kind, body|
+    [body.bytesize].pack("N") + kind + body + [png_crc32.call(kind + body)].pack("N")
+  end
+  png_stored_zlib = lambda do |raw|
+    out = "\x78\x01"
+    pos = 0
+    while pos < raw.bytesize
+      n = raw.bytesize - pos
+      n = 65535 if n > 65535
+      bfinal = (pos + n == raw.bytesize) ? 1 : 0
+      out += [bfinal, n, (~n) & 0xFFFF].pack("Cvv") + raw[pos, n]
+      pos += n
+    end
+    out + [png_adler32.call(raw)].pack("N")
+  end
+  png_paeth = lambda do |a, b, c|
+    p = a + b - c
+    pa = (p - a).abs
+    pb = (p - b).abs
+    pc = (p - c).abs
+    pa <= pb && pa <= pc ? a : (pb <= pc ? b : c)
+  end
+  png_filter_rows = lambda do |pixels, w, h, ch, ftype|
+    stride = w * ch
+    raw = []
+    prev = Array.new(stride, 0)
+    h.times do |y|
+      row = pixels[y * stride, stride]
+      raw.push(ftype)
+      stride.times do |i|
+        a = i >= ch ? row[i - ch] : 0
+        b = prev[i]
+        c = i >= ch ? prev[i - ch] : 0
+        pred = case ftype
+               when 0 then 0
+               when 1 then a
+               when 2 then b
+               when 3 then (a + b) >> 1
+               when 4 then png_paeth.call(a, b, c)
+               end
+        raw.push((row[i] - pred) & 0xFF)
+      end
+      prev = row
+    end
+    raw.pack("C*")
+  end
+  make_raw_png = lambda do |w, h, color_type, zdata, opts = {}|
+    depth = opts[:depth] || 8
+    comp = opts[:comp] || 0
+    fmethod = opts[:fmethod] || 0
+    interlace = opts[:interlace] || 0
+    ihdr = [w, h, depth, color_type, comp, fmethod, interlace].pack("NNCCCCC")
+    chunks = ["\x89PNG\r\n\x1a\n", png_chunk.call("IHDR", ihdr)]
+    (opts[:before] || []).each { |k, b| chunks.push(png_chunk.call(k, b)) }
+    chunks.push(png_chunk.call("IDAT", zdata)) unless opts[:no_idat]
+    (opts[:after] || []).each { |k, b| chunks.push(png_chunk.call(k, b)) }
+    chunks.push(png_chunk.call("IEND", opts[:iend_body] || "")) unless opts[:no_iend]
+    chunks.join
+  end
+  write_bin = lambda do |path, data|
+    File.open(path, "wb") { |f| f.write(data) }
+  end
+
+  # ---- read_png: all 5 scanline filters (0..4) across Gray, RGB and RGBA ----
+  [[0, 1], [2, 3], [6, 4]].each do |ct, ch|
+    h = 5
+    w = 7
+    px = Array.new(h * w * ch) { |i| (i * 41 + 19) & 255 }
+    shape = ch == 1 ? [h, w] : [h, w, ch]
+    5.times do |ftype|
+      raw = png_filter_rows.call(px, w, h, ch, ftype)
+      write_bin.call(out_path, make_raw_png.call(w, h, ct, png_stored_zlib.call(raw)))
+      got = GPU::Image.read_png(out_path)
+      assert_equal("read_png color=#{ct} filter=#{ftype} shape", shape, got.shape)
+      assert_true("read_png color=#{ct} filter=#{ftype} pixels", bytes(got) == px)
+    end
+  end
+
+  # ---- read_png: dynamic Huffman (btype=2, 10-bit codes), RGBA, multi-IDAT, ancillary + PLTE ----
+  rgba16_dyn_png =
+    "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x10\x00\x00\x00\x10" \
+    "\x08\x06\x00\x00\x00\x1f\xf3\xff\x61\x00\x00\x00\x01\x73\x52\x47\x42\x00\xae\xce\x1c\xe9\x00\x00" \
+    "\x00\x18\x74\x45\x58\x74\x53\x6f\x66\x74\x77\x61\x72\x65\x00\x6d\x72\x75\x62\x79\x2d\x67\x70\x75" \
+    "\x2d\x69\x6d\x61\x67\x65\x20\xb3\xee\xdd\x00\x00\x00\x09\x50\x4c\x54\x45\xff\x00\x00\x00\xff\x00" \
+    "\x00\x00\xff\x2d\x4a\xcd\x8a\x00\x00\x00\x00\x49\x44\x41\x54\x35\xaf\x06\x1e\x00\x00\x00\x01\x49" \
+    "\x44\x41\x54\x78\x76\xe6\x84\xe6\x00\x00\x00\x01\x49\x44\x41\x54\xda\x4e\x3e\x46\x22\x00\x00\x00" \
+    "\x11\x49\x44\x41\x54\x45\xd2\x6d\x4c\xd5\x55\x1c\x07\xf0\xff\x7d\x38\xfe\xc6\xb9\x3b\x70\x9f\x32" \
+    "\x32\x5d\x00\x00\x00\x00\x49\x44\x41\x54\x35\xaf\x06\x1e\x00\x00\x03\x1c\x49\x44\x41\x54\xb9\x24" \
+    "\x49\x66\x17\x03\x25\x10\x0a\xd4\x11\x6d\x35\xa4\xb6\x14\x66\x45\xf6\xa2\x1a\xe6\xdc\xa2\xad\x36" \
+    "\x75\xd6\x96\x8a\x2f\xae\xf7\xd6\x8b\xa6\xb9\x79\x7d\x78\xd1\x03\x2d\x8d\xf1\x02\xe6\xec\xc1\x29" \
+    "\x6c\xb4\xb2\x69\xc3\xcc\x31\xb4\x19\x11\xe9\xd4\x52\x16\x08\xf7\x82\xe1\x81\x71\xee\xf9\xf9\xfd" \
+    "\xff\x65\xf6\xe2\xb3\xf3\x3d\x67\xf7\xc5\xff\x7e\xf7\x75\x1c\x87\x1d\xe5\xbb\xc3\x0f\x05\xc7\xb8" \
+    "\x24\xeb\x1f\x5e\x19\x1e\xe2\xba\x82\x8b\xfb\x5f\x2c\xfe\x85\x9b\xaa\x4e\xf1\xdb\xab\xba\xf8\xfd" \
+    "\x97\x8f\xf1\x07\xcd\xed\x8f\xee\x6b\x69\xe5\xd6\xe4\x41\xee\xe8\xd8\xc3\x27\xcf\x24\xf8\xf4\xb5" \
+    "\x1d\xc7\x7d\x14\x0e\xb2\x22\xed\xa8\x0c\x84\xe0\x9a\x8e\xab\x1c\x58\x82\x7c\x1b\x4a\x41\xeb\x5c" \
+    "\x55\xa1\x53\x6a\x16\x39\x17\x6a\x61\xbe\xfe\x4a\x15\xe9\x0d\x7e\x0a\x0b\x87\x24\x2c\xf0\xce\x2d" \
+    "\x54\x29\xe2\x54\x86\xfc\x07\x8c\x40\x58\x30\xee\xa9\xfb\xf7\x4a\x38\x27\x92\xf8\xfd\x06\x9c\x4e" \
+    "\x20\xbb\x50\xc6\x65\xc8\x3a\x52\xc4\xd6\xcb\x8c\xfd\x5c\xde\x46\x4e\x81\x0f\x26\xec\x98\xac\xb5" \
+    "\xd2\x7b\xcb\xc0\x5b\x30\x6a\x63\x52\xdb\x16\xf9\x14\xf2\x8c\x75\x82\xde\x17\xf8\x4c\x03\x2d\x14" \
+    "\x27\x09\x7f\x83\xb4\x71\xa8\x00\xf2\xcc\x10\x4d\x99\x25\xb4\x0f\x39\x17\x96\x41\xb6\xd9\x44\xf3" \
+    "\xcd\x21\x2a\x45\x6e\x03\x61\x1c\xa7\xa8\x71\xc1\x93\x95\x2f\xe5\xf0\x33\x6b\xe7\x71\xc3\xea\x0c" \
+    "\xbf\xba\xea\x3f\x6e\xde\x3e\x7a\xf6\xdd\x4d\xd7\x39\x16\x1d\xe4\x8f\xc3\xfd\xfc\x49\x6d\x2f\xb7" \
+    "\x97\xff\xf0\xfa\x77\x03\x27\xf8\xc7\x53\x47\xf9\xfc\x70\x1b\x0f\xee\xfd\x8c\x6f\x7e\xbd\x7f\xc4" \
+    "\x57\xb6\x71\x11\x2b\x1f\x4a\x09\x80\x80\x61\xdd\xa5\xb2\x74\xbd\x1a\x45\x1e\x83\x14\x4c\xe8\x35" \
+    "\x28\xb4\x5b\x4d\x21\x0f\xc0\x0c\x0c\xe9\x41\x75\x59\x97\xf8\xbd\x52\x96\x43\x8d\x77\xb6\x53\xa3" \
+    "\xa8\xa7\x75\xc8\x3b\xe0\x00\x7c\x23\xaa\xe9\xa2\xe8\xa6\x69\xe4\x08\x34\xc2\x7b\xa2\x97\xba\x45" \
+    "\x09\x4d\xa2\xc4\xc2\x9a\xfc\xb8\x9c\x46\x21\x77\xec\x41\x59\x66\x9b\x65\x30\xe6\x48\x03\x93\x78" \
+    "\x7b\xc4\x16\xcb\xb4\xfd\x4d\x16\x22\x8f\xc3\x01\x78\xd8\x9e\x90\xc5\xf6\x59\x39\x82\x3c\xcf\x2d" \
+    "\xd1\xfd\x02\x32\x09\xca\x98\x5d\xf4\x3b\x8a\x99\x80\x28\xde\xa6\x4c\x84\xf2\xcd\x38\x45\x71\x77" \
+    "\xdf\x15\x54\x9b\x36\xfa\xc9\xbc\x41\xb5\xc8\x0b\xe1\x6f\x94\xf8\xfc\xe1\xaa\x2d\xaf\x1c\x79\x8c" \
+    "\x37\xb6\x46\x79\xf3\xa7\xf9\xbc\x33\xa9\xf8\xa3\xdd\x41\x3e\x64\x66\xf9\xc8\xc4\x24\x1f\xbb\xfa" \
+    "\x2f\xf7\x5c\xb8\xca\x67\x9f\x1e\x48\x5e\x2a\xed\xe3\xeb\xe1\x9f\x39\xd5\xf2\x3d\x9b\xf5\xc7\x39" \
+    "\xab\xae\x73\xb1\xef\x85\x74\x35\x7b\x05\xba\x45\xba\x8b\xbc\xa1\xc7\xb1\xc8\x88\xea\x98\x2b\xb0" \
+    "\xc2\x5b\xe4\x2e\xf5\xad\x4e\x60\x91\xee\x02\x1d\xd5\x03\x05\x3a\xac\xbe\xd4\x69\x3f\xf5\xe3\x73" \
+    "\xfb\xe6\x96\xd7\x27\xfe\xa2\xb4\x88\xd0\xf8\xdc\x32\x1f\x87\x7e\xb1\x19\xf7\xc4\xfd\x7b\x1a\xb2" \
+    "\x85\xc5\xef\xd3\x38\x9d\x40\xd5\xd6\xa2\xb8\x7c\x10\x85\x90\x3d\x27\xa7\x6c\x05\xb8\x6b\x73\xbc" \
+    "\x75\xce\xc4\x9a\xa0\x55\x32\xb2\xeb\x32\x8c\xd9\x5b\x58\x66\x48\x06\x90\x13\x6e\x89\x8d\xde\x12" \
+    "\xbb\x29\x60\xd6\x60\x65\xff\x2f\x71\xd6\xd4\xa3\xb8\x2e\xca\x11\xf7\x96\x98\x07\xeb\xcc\x9f\x28" \
+    "\x7c\xa9\xb7\xc4\x10\xf8\x51\xe2\x3b\x95\x0d\xed\xdb\x56\xd4\xf1\x87\xe5\x35\x9c\x5c\xf6\x04\x7f" \
+    "\x51\xb8\x94\x3b\x9b\x16\x55\x77\xad\x7d\x80\xcf\x3c\x17\xe2\x0b\x5b\xfd\x7c\xe5\xcd\x19\x1e\xdd" \
+    "\x9b\xee\x9d\xee\x19\x66\x71\xf8\x0a\x47\x7e\xbd\xc4\xd1\x5b\xe7\xb9\x3c\xef\xf4\x6b\x77\x01\x02" \
+    "\x27\xa5\x38\xc3\x84\x9c\x00\x00\x00\x01\x49\x44\x41\x54\xdd\xd0\x5a\xd3\x81\x00\x00\x00\x05\x66" \
+    "\x4f\x4f\x6f\x61\x66\x74\x65\x72\x3d\x4a\x3d\x82\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82"
+  rgba16_expected = []
+  16.times do |y|
+    16.times do |x|
+      rgba16_expected.push((x * 13 + y * 7) & 255, ((x * x + y * 3) ^ (y * 19)) & 255,
+                           (255 - x * 9 + y * 5) & 255,
+                           ((x + y) % 5 != 0) ? 255 : ((x * 29 + y * 11) & 255))
+    end
+  end
+  write_bin.call(out_path, rgba16_dyn_png)
+  rgba16_got = GPU::Image.read_png(out_path)
+  assert_true("read_png dynamic Huffman RGBA returns GPU::UInt8", rgba16_got.class == GPU::UInt8)
+  assert_equal("read_png dynamic Huffman RGBA shape", [16, 16, 4], rgba16_got.shape)
+  assert_true("read_png dynamic Huffman RGBA (10-bit codes, 5 filters, multi-IDAT, ancillary+PLTE) pixels",
+              bytes(rgba16_got) == rgba16_expected)
+
+  # Multi-block DEFLATE (Z_SYNC_FLUSH + Z_FULL_FLUSH) 16x8 RGB with Average filter (type 3).
+  rgb16x8_mb_png =
+    "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x10\x00\x00\x00\x08" \
+    "\x08\x02\x00\x00\x00\x7f\x14\xe8\xc0\x00\x00\x00\x8a\x49\x44\x41\x54\x78\xda\x62\x66\xf0\x9c\x24" \
+    "\xef\x92\xa1\x1f\x5c\x61\x97\xdc\xee\x57\x34\x3d\xb6\x49\x2d\x77\xa2\x59\x8d\xa2\x6b\x8f\x41\xe8" \
+    "\x6c\x87\x14\x6d\xff\x12\xab\xf8\x66\xaf\xbc\xc9\x91\x75\x4a\x99\xbd\x46\x15\x73\x1d\x99\x05\xcd" \
+    "\xa2\x24\xd0\xc0\x0c\x09\x09\xdc\x42\xcc\x52\x76\xc9\x98\xa2\x00\x00\x00\x00\xff\xff\xc2\xa3\x8b" \
+    "\x59\xc9\x3d\x9b\x78\xe3\x41\x1a\x80\xae\x24\xca\x78\x98\x38\xb3\x71\x44\x0d\x92\x00\x00\x00\x00" \
+    "\xff\xff\x93\x90\x40\x07\x33\xe0\x04\x04\x30\xdb\x24\xb4\xa2\x08\xe0\x06\x10\x45\xcc\x2e\x99\xbd" \
+    "\x38\xcc\x42\x55\x08\x03\x00\xb3\x14\x3e\x77\x0b\x94\x0f\xdf\x00\x00\x00\x00\x49\x45\x4e\x44\xae" \
+    "\x42\x60\x82"
+  rgb16x8_expected = []
+  8.times { |y| 16.times { |x| 3.times { |c| rgb16x8_expected.push((x * 31 + y * 17 + c * 73) & 255) } } }
+  write_bin.call(out_path, rgb16x8_mb_png)
+  rgb16x8_got = GPU::Image.read_png(out_path)
+  assert_equal("read_png multi-block RGB Average shape", [8, 16, 3], rgb16x8_got.shape)
+  assert_true("read_png multi-block RGB Average pixels", bytes(rgb16x8_got) == rgb16x8_expected)
+
+  # Dynamic Huffman with empty distance tree (HDIST=0, len=0) and 1-symbol distance tree (count[1]=1).
+  empty_dist_png =
+    "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x01" \
+    "\x08\x00\x00\x00\x00\xd1\x49\x20\x56\x00\x00\x00\x15\x49\x44\x41\x54\x78\x01\x05\xe0\x81\x08\x00" \
+    "\x00\x00\x80\x00\xac\xf6\xfe\x50\x87\x0d\x00\xc7\x00\x84\x1e\x39\x78\x70\x00\x00\x00\x00\x49\x45" \
+    "\x4e\x44\xae\x42\x60\x82"
+  write_bin.call(out_path, empty_dist_png)
+  assert_equal("read_png dynamic Huffman with empty distance tree", [[0x41, 0x42]],
+               GPU::Image.read_png(out_path).to_a)
+
+  single_dist_png =
+    "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x08\x00\x00\x00\x01" \
+    "\x08\x00\x00\x00\x00\xc6\x6b\xb0\x9f\x00\x00\x00\x16\x49\x44\x41\x54\x78\x01\x2d\xe0\xb1\x00\x00" \
+    "\x00\x00\x80\x30\x24\x99\xbf\x4a\x4f\xc3\x05\x0b\xfd\x02\xa9\x12\x1a\xb9\xa6\x00\x00\x00\x00\x49" \
+    "\x45\x4e\x44\xae\x42\x60\x82"
+  write_bin.call(out_path, single_dist_png)
+  assert_equal("read_png dynamic Huffman with 1-symbol distance tree", [Array.new(8, 0x55)],
+               GPU::Image.read_png(out_path).to_a)
+
+  # GPU pipeline integration: read_png -> cast -> gaussian_filter -> colormap -> write_png -> read_png.
+  loaded_gray = GPU::Image.read_png("#{REFERENCE}/gray16.png")
+  piped_rgb = GPU::SFloat.cast(loaded_gray).gaussian_filter(1.0).colormap(:viridis)
+  GPU::Image.write_png(out_path, piped_rgb)
+  assert_equal("read_png integrates with GPU::SFloat.cast/gaussian_filter/colormap",
+               piped_rgb.to_a, GPU::Image.read_png(out_path).to_a)
+
+  # Repeated read_png (GC stress / leak check).
+  gc_ok = true
+  25.times do
+    r = GPU::Image.read_png("#{REFERENCE}/rgb16.png")
+    gc_ok = false unless r.shape == [16, 16, 3]
+  end
+  assert_true("25 repeated read_png calls succeed", gc_ok)
+
+  # ---- read_png: errors ----
+  io_err_class = Object.const_defined?(:SystemCallError) ? SystemCallError : RuntimeError
+  assert_raise("read_png(nil) -> TypeError", TypeError) { GPU::Image.read_png(nil) }
+  assert_raise("read_png(Integer) -> TypeError", TypeError) { GPU::Image.read_png(42) }
+  assert_raise("read_png(Symbol) -> TypeError", TypeError) { GPU::Image.read_png(:file) }
+  assert_raise("read_png with NUL byte -> ArgumentError", ArgumentError) { GPU::Image.read_png("a\0b.png") }
+  assert_raise("read_png without args -> ArgumentError", ArgumentError) { GPU::Image.read_png }
+  assert_raise("read_png missing file -> SystemCallError", io_err_class) do
+    GPU::Image.read_png("#{HERE}/no-such-file.png")
+  end
+  assert_raise("read_png directory -> SystemCallError", io_err_class) do
+    GPU::Image.read_png(HERE)
+  end
+
+  valid_1x1_z = png_stored_zlib.call("\x00\x7f")
+  valid_1x1_png = make_raw_png.call(1, 1, 0, valid_1x1_z)
+  bad_crc_png = valid_1x1_png.dup
+  bad_crc_png[-13] = ((bad_crc_png.getbyte(-13) ^ 1) & 0xFF).chr
+  bad_adler_z = valid_1x1_z[0, valid_1x1_z.bytesize - 1] + ((valid_1x1_z.getbyte(-1) ^ 1) & 0xFF).chr
+
+  read_err_cases = {
+    "empty file"                 => "",
+    "bad signature"              => "not a png file at all",
+    "truncated header"           => valid_1x1_png[0, 18],
+    "truncated mid-IDAT"         => valid_1x1_png[0, valid_1x1_png.bytesize - 16],
+    "missing IEND"               => valid_1x1_png[0, valid_1x1_png.bytesize - 12],
+    "bad CRC"                    => bad_crc_png,
+    "non-IHDR first chunk"       => "\x89PNG\r\n\x1a\n" + png_chunk.call("tEXt", "hi") + png_chunk.call("IEND", ""),
+    "duplicate IHDR"             => make_raw_png.call(1, 1, 0, valid_1x1_z,
+                                                      before: [["IHDR", [1, 1, 8, 0, 0, 0, 0].pack("NNCCCCC")]]),
+    "invalid IHDR length"        => "\x89PNG\r\n\x1a\n" + png_chunk.call("IHDR", "\x00" * 12) + png_chunk.call("IEND", ""),
+    "zero width"                 => make_raw_png.call(0, 1, 0, valid_1x1_z),
+    "zero height"                => make_raw_png.call(1, 0, 0, valid_1x1_z),
+    "allocation bomb dimensions" => make_raw_png.call(100000, 100000, 6, valid_1x1_z),
+    "16-bit depth"               => make_raw_png.call(1, 1, 0, png_stored_zlib.call("\x00\x12\x34"), depth: 16),
+    "4-bit depth"                => make_raw_png.call(1, 1, 0, valid_1x1_z, depth: 4),
+    "indexed color type 3"       => make_raw_png.call(1, 1, 3, valid_1x1_z, before: [["PLTE", "\x00\x00\x00"]]),
+    "gray+alpha color type 4"    => make_raw_png.call(1, 1, 4, png_stored_zlib.call("\x00\x7f\xff")),
+    "interlaced Adam7"           => make_raw_png.call(1, 1, 0, valid_1x1_z, interlace: 1),
+    "unsupported compression"    => make_raw_png.call(1, 1, 0, valid_1x1_z, comp: 1),
+    "unsupported filter method"  => make_raw_png.call(1, 1, 0, valid_1x1_z, fmethod: 1),
+    "unknown critical chunk"     => make_raw_png.call(1, 1, 0, valid_1x1_z, before: [["FOOB", "\x01"]]),
+    "PLTE in grayscale"          => make_raw_png.call(1, 1, 0, valid_1x1_z, before: [["PLTE", "\x00\x00\x00"]]),
+    "non-consecutive IDAT"       => "\x89PNG\r\n\x1a\n" +
+                                    png_chunk.call("IHDR", [1, 1, 8, 0, 0, 0, 0].pack("NNCCCCC")) +
+                                    png_chunk.call("IDAT", valid_1x1_z[0, 4]) +
+                                    png_chunk.call("tEXt", "gap") +
+                                    png_chunk.call("IDAT", valid_1x1_z[4..-1]) +
+                                    png_chunk.call("IEND", ""),
+    "missing IDAT"               => make_raw_png.call(1, 1, 0, valid_1x1_z, no_idat: true),
+    "non-zero IEND length"       => make_raw_png.call(1, 1, 0, valid_1x1_z, iend_body: "\x00"),
+    "truncated zlib stream"      => make_raw_png.call(1, 1, 0, "\x78\x01\x01"),
+    "bad zlib compression"       => make_raw_png.call(1, 1, 0, "\x79\x19" + valid_1x1_z[2..-1]),
+    "bad zlib FCHECK"            => make_raw_png.call(1, 1, 0, "\x78\x02" + valid_1x1_z[2..-1]),
+    "zlib FDICT"                 => make_raw_png.call(1, 1, 0, "\x78\x20" + valid_1x1_z[2..-1]),
+    "bad Adler-32"               => make_raw_png.call(1, 1, 0, bad_adler_z),
+    "invalid deflate btype 3"    => make_raw_png.call(1, 1, 0, "\x78\x01\x07\x00\x00\x00\x00\x00"),
+    "bad stored block nlen"      => make_raw_png.call(1, 1, 0, "\x78\x01\x01\x02\x00\x00\x00\x00\x7f\x00\x81\x00\x80"),
+    "decompressed too short"     => make_raw_png.call(2, 2, 0, png_stored_zlib.call("\x00\x01")),
+    "decompressed too long"      => make_raw_png.call(1, 1, 0, png_stored_zlib.call("\x00\x01\x02\x03")),
+    "invalid filter byte 5"      => make_raw_png.call(1, 1, 0, png_stored_zlib.call("\x05\x7f")),
+  }
+  read_err_cases.each do |label, data|
+    write_bin.call(out_path, data)
+    assert_raise("read_png(#{label}) -> ArgumentError", ArgumentError) { GPU::Image.read_png(out_path) }
+  end
+  File.delete(out_path) if File.exist?(out_path)
+
   # ---- colormap: the result ----
   VIRIDIS_0   = [68, 1, 84]
   VIRIDIS_64  = [58, 82, 139]
