@@ -58,14 +58,21 @@ mrb_value image_write_png(mrb_state *mrb, mrb_value self) {
 
 mrb_value image_read_png(mrb_state *mrb, mrb_value self) {
   const char *path;
-  struct RClass *uint8;
+  struct RClass *gpu, *uint8, *uint16;
   gpu_rt_buffer *dst;
 
+  (void)self;
   mrb_get_args(mrb, "z", &path);
-  uint8 = mrb_class_get_under(mrb, mrb_module_get(mrb, "GPU"), "UInt8");
+  gpu = mrb_module_get(mrb, "GPU");
+  uint8 = mrb_class_get_under(mrb, gpu, "UInt8");
+  uint16 = mrb_class_get_under(mrb, gpu, "UInt16");
   gpu_mrb_collect_for(mrb);
   dst = gpu_img_png_read(path);
-  if (dst) return gpu_rt_buffer_wrap(mrb, uint8, dst);
+  if (dst) {
+    return gpu_rt_buffer_wrap(mrb,
+                              gpu_rt_buffer_dtype(mrb, dst) == GPU_RT_DTYPE_UINT16 ? uint16 : uint8,
+                              dst);
+  }
 
   raise_png_io_or_last(mrb, path);
   return mrb_nil_value();   /* not reached */

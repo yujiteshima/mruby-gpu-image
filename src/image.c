@@ -57,6 +57,16 @@ void mrb_mruby_gpu_image_gem_init(mrb_state *mrb) {
                              MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
   mrb_define_module_function(mrb, image, "convolve", image_convolve,
                              MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
+  mrb_define_module_function(mrb, image, "uniform_filter", image_uniform_filter,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
+  mrb_define_module_function(mrb, image, "median_filter", image_median_filter,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
+  mrb_define_module_function(mrb, image, "shift", image_shift,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(3, 0));
+  mrb_define_module_function(mrb, image, "rotate", image_rotate,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(4, 0));
+  mrb_define_module_function(mrb, image, "affine_transform", image_affine_transform,
+                             MRB_ARGS_REQ(2) | MRB_ARGS_KEY(5, 0));
 }
 
 /* mruby runs gem finals in reverse dependency order, so this runs before

@@ -1,0 +1,65 @@
+#version 450
+
+// zoom_c: separable zoom (order 0 nearest or order 1 bilinear) for 3-D
+// [height, width, channels] float32 images, reusing ndimage.c's exact
+// double-precision row/col lookup tables.
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const int ORDER = 1; // 0 or 1
+
+layout(set = 0, binding = 0) readonly  buffer Src   { float src[]; };   // [in_H, in_W, C]
+layout(set = 0, binding = 1) writeonly buffer Dst   { float dst[]; };   // [out_H, out_W, C]
+// table[0].x = channels; table[1 .. out_H] = row entries;
+// table[1 + out_H .. out_H + out_W] = col entries.
+layout(set = 0, binding = 2) readonly  buffer Table { ivec4 table[]; };
+
+layout(push_constant) uniform PushConstants {
+    int in_width;
+    int out_width;
+    int out_height;
+    uint cval; // float32 bits
+} pc;
+
+const int OUTSIDE = -2;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_WorkGroupID.y);
+    int c = int(gl_WorkGroupID.z);
+    int channels = table[0].x;
+    if (x >= pc.out_width || y >= pc.out_height || c >= channels) return;
+
+    ivec4 cy = table[1 + y];
+    ivec4 cx = table[1 + pc.out_height + x];
+    float cval = uintBitsToFloat(pc.cval);
+
+    int ix0 = max(cx.x, 0);
+    int ix1 = max(cx.y, 0);
+    int row0 = max(cy.x, 0) * pc.in_width;
+    float v00 = src[(row0 + ix0) * channels + c];
+    v00 = (cy.x < 0 || cx.x < 0) ? cval : v00;
+    float t;
+    if (ORDER == 0) {
+        t = floatBitsToUint(v00) == 0x80000000u ? 0.0 : v00;
+    } else {
+        int row1 = max(cy.y, 0) * pc.in_width;
+        float v01 = src[(row0 + ix1) * channels + c];
+        float v10 = src[(row1 + ix0) * channels + c];
+        float v11 = src[(row1 + ix1) * channels + c];
+        v01 = (cy.x < 0 || cx.y < 0) ? cval : v01;
+        v10 = (cy.y < 0 || cx.x < 0) ? cval : v10;
+        v11 = (cy.y < 0 || cx.y < 0) ? cval : v11;
+        float wx0 = intBitsToFloat(cx.z);
+        float wx1 = intBitsToFloat(cx.w);
+        float wy0 = intBitsToFloat(cy.z);
+        float wy1 = intBitsToFloat(cy.w);
+        t = v00 * wy0 * wx0;
+        t += v01 * wy0 * wx1;
+        t += v10 * wy1 * wx0;
+        t += v11 * wy1 * wx1;
+    }
+
+    dst[(y * pc.out_width + x) * channels + c] =
+        (cy.x == OUTSIDE || cx.x == OUTSIDE) ? cval : t;
+}

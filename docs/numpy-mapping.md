@@ -39,9 +39,9 @@ Every function below but `correlate` and `convolve` is also a method of the arra
 | `matplotlib.pyplot.imsave('out.png', gray, cmap='gray', vmin=0, vmax=255)` | `GPU::Image.write_png("out.png", gray)` | A uint8 array is written as it is, with no colormap. |
 | `buf = io.BytesIO(); Image.fromarray(rgb).save(buf, format='png'); buf.getvalue()` | `GPU::Image.encode_png(rgb)` | The file's bytes, as a `String`. |
 | `cv2.imencode('.png', bgr)[1].tobytes()` | `GPU::Image.encode_png(rgb)` | OpenCV's channel order is BGR; this gem's is RGB. |
-| `numpy.asarray(Image.open('in.png'))` | `GPU::Image.read_png("in.png")` | Decodes non-interlaced 8-bit grayscale (`[height, width]`), RGB (`[height, width, 3]`) and RGBA (`[height, width, 4]`) PNGs directly into a `GPU::UInt8` array, without zlib or libpng. |
-| `matplotlib.pyplot.imread('in.png')` | `GPU::SFloat.cast(GPU::Image.read_png("in.png")) / 255.0` | `imread` returns float32 in `[0, 1]`; `read_png` returns `GPU::UInt8` in `0..255`. |
-| `Image.fromarray(rgba).save(...)`, 16-bit / indexed / interlaced PNGs | not available | `write_png`/`encode_png` support 8-bit gray and RGB; `read_png` supports non-interlaced 8-bit gray, RGB and RGBA. |
+| `numpy.asarray(Image.open('in.png'))` | `GPU::Image.read_png("in.png")` | Decodes non-interlaced 8-bit (`GPU::UInt8`) or 16-bit (`GPU::UInt16`, host byte order) grayscale (`[height, width]`), RGB (`[height, width, 3]`) and RGBA (`[height, width, 4]`) PNGs directly, without zlib or libpng. |
+| `matplotlib.pyplot.imread('in.png')` | `GPU::SFloat.cast(GPU::Image.read_png("in.png")) / 255.0` | `imread` returns float32 in `[0, 1]`; `read_png` returns `GPU::UInt8` (`0..255`) or `GPU::UInt16` (`0..65535`). |
+| `Image.fromarray(rgba).save(...)`, indexed / interlaced PNGs | not available | `write_png`/`encode_png` support 8-bit gray and RGB; `read_png` supports non-interlaced 8-bit and 16-bit gray, RGB and RGBA. |
 
 The files differ from Pillow's in size, not in content: Pillow compresses with zlib's dynamic Huffman codes, this gem with the fixed ones (see the README, "Design"). Every PNG reader shows the same pixels.
 
@@ -66,4 +66,8 @@ The files differ from Pillow's in size, not in content: Pillow compresses with z
 | `cndi.convolve(a, k)` with `k` a CuPy array | `GPU::Image.convolve(a, k)` with `k` a `GPU::SFloat` | The kernel stays on the GPU, and the shader reads it there. |
 | `ndi.gaussian_filter(uint8_image, 2.0)` | `GPU::Image.gaussian_filter(GPU::SFloat.cast(uint8_image), 2.0)` | float32 only: other arrays raise `TypeError`. The result is float32; SciPy's would be uint8, with the fractions cut off. |
 | `numpy.correlate(x, v)`, `numpy.convolve(x, v)` | not available | One-dimensional, and not the same functions. |
-| `ndi.uniform_filter`, `ndi.median_filter`, `ndi.shift`, `ndi.rotate`, `ndi.affine_transform` | not available | |
+| `ndi.uniform_filter(a, size, mode='reflect', cval=0.0, origin=0)` | `GPU::Image.uniform_filter(a, size, mode: :reflect, cval: 0.0, origin: 0)` | Separable box mean on `[h, w]` or `[h, w, c]` float32 images; scalar or `[sy, sx]` size and origin. |
+| `ndi.median_filter(a, size, mode='reflect', cval=0.0, origin=0)` | `GPU::Image.median_filter(a, size, mode: :reflect, cval: 0.0, origin: 0)` | 2-D spatial median on `[h, w]` or `[h, w, c]` (`sy * sx <= 121`). Returns sorted index `n / 2`, matching SciPy's exact definition for even windows. |
+| `ndi.shift(a, shift, order=1, mode='constant', cval=0.0)` | `GPU::Image.shift(a, shift, order: 1, mode: :constant, cval: 0.0)` | `order: 0` or `1` (default `1`), all 7 SciPy modes, `[h, w]` or `[h, w, c]`. |
+| `ndi.rotate(a, angle, reshape=True, order=1, mode='constant', cval=0.0)` | `GPU::Image.rotate(a, angle, reshape: true, order: 1, mode: :constant, cval: 0.0)` | Degrees counterclockwise, `order: 0` or `1` (default `1`), `[h, w]` or `[h, w, c]`. |
+| `ndi.affine_transform(a, matrix, offset=0, output_shape=None, order=1, mode='constant', cval=0.0)` | `GPU::Image.affine_transform(a, matrix, offset: [0.0, 0.0], output_shape: nil, order: 1, mode: :constant, cval: 0.0)` | 2×2 matrix + 2-element offset, `order: 0` or `1` (default `1`), all 7 SciPy modes, `[h, w]` or `[h, w, c]`. |

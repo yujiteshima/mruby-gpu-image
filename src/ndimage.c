@@ -40,7 +40,7 @@ static struct RClass *sfloat_class(mrb_state *mrb) {
 
 /* ---- Arguments ---- */
 
-/* The image: a two-dimensional GPU::SFloat. Another dtype gets a hint. */
+/* The image: a two-dimensional [h, w] GPU::SFloat (correlate/convolve). */
 static gpu_rt_buffer *image_arg(mrb_state *mrb, mrb_value obj, const char *fn) {
   gpu_rt_buffer *buf = gpu_rt_buffer_check(mrb, obj);
   if (buf && gpu_rt_buffer_dtype(mrb, buf) != GPU_RT_DTYPE_FLOAT32) {
@@ -50,6 +50,19 @@ static gpu_rt_buffer *image_arg(mrb_state *mrb, mrb_value obj, const char *fn) {
   }
   buf = image_array_arg(mrb, obj, GPU_RT_DTYPE_FLOAT32, "SFloat", "the image");
   if (gpu_img_image_check(buf) < 0) gpu_mrb_raise_last(mrb);
+  return buf;
+}
+
+/* The image: a 2-D [h, w] or 3-D [h, w, c] GPU::SFloat. */
+static gpu_rt_buffer *image_nd_arg(mrb_state *mrb, mrb_value obj, const char *fn) {
+  gpu_rt_buffer *buf = gpu_rt_buffer_check(mrb, obj);
+  if (buf && gpu_rt_buffer_dtype(mrb, buf) != GPU_RT_DTYPE_FLOAT32) {
+    mrb_raisef(mrb, E_TYPE_ERROR,
+               "%s: the image must be a GPU::SFloat, got %C (%s); GPU::SFloat.cast(image) converts it on the GPU",
+               fn, mrb_obj_class(mrb, obj), gpu_rt_dtype_name(mrb, gpu_rt_buffer_dtype(mrb, buf)));
+  }
+  buf = image_array_arg(mrb, obj, GPU_RT_DTYPE_FLOAT32, "SFloat", "the image");
+  if (gpu_img_image_nd_check(buf) < 0) gpu_mrb_raise_last(mrb);
   return buf;
 }
 
@@ -123,7 +136,7 @@ mrb_value image_gaussian_filter(mrb_state *mrb, mrb_value self) {
   int64_t order[2], mode[2], radius[2];
 
   mrb_get_args(mrb, "oo:", &a, &sigma_v, &kw);
-  src = image_arg(mrb, a, fn);
+  src = image_nd_arg(mrb, a, fn);
 
   for (int ax = 0; ax < 2; ax++) {
     sigma[ax] = num_arg(mrb, axis_value(mrb, sigma_v, ax, fn, "sigma"), fn, "sigma");
@@ -250,7 +263,7 @@ mrb_value image_zoom(mrb_state *mrb, mrb_value self) {
   int64_t out[2];
 
   mrb_get_args(mrb, "oo:", &a, &zoom_v, &kw);
-  src = image_arg(mrb, a, fn);
+  src = image_nd_arg(mrb, a, fn);
   if (!mrb_undef_p(kw_values[0])) order = int_arg(mrb, kw_values[0], fn, "order");
   if (gpu_img_zoom_order_check(order, !mrb_undef_p(kw_values[0])) < 0) gpu_mrb_raise_last(mrb);
   if (!mrb_undef_p(kw_values[1])) mode = mode_arg(mrb, kw_values[1], 0, fn);
@@ -267,4 +280,184 @@ mrb_value image_zoom(mrb_state *mrb, mrb_value self) {
   sfloat = sfloat_class(mrb);
   gpu_mrb_collect_for(mrb);
   return sfloat_result(mrb, sfloat, gpu_img_zoom(src, out[0], out[1], order, mode, grid_mode, cval));
+}
+
+/* ---- uniform_filter and median_filter ---- */
+
+static mrb_value rank_or_uniform(mrb_state *mrb, int is_median) {
+  const char *fn = is_median ? "median_filter" : "uniform_filter";
+  mrb_value a, size_v;
+  mrb_sym kw_names[3] = {
+    mrb_intern_lit(mrb, "mode"), mrb_intern_lit(mrb, "cval"), mrb_intern_lit(mrb, "origin"),
+  };
+  mrb_value kw_values[3];
+  const mrb_kwargs kw = { 3, 0, kw_names, kw_values, NULL };
+  gpu_rt_buffer *src;
+  struct RClass *sfloat;
+  int64_t size[2], origin[2] = { 0, 0 };
+  long mode = GPU_IMG_MODE_REFLECT;
+  double cval = 0.0;
+
+  mrb_get_args(mrb, "oo:", &a, &size_v, &kw);
+  src = image_nd_arg(mrb, a, fn);
+  for (int ax = 0; ax < 2; ax++) {
+    size[ax] = int_arg(mrb, axis_value(mrb, size_v, ax, fn, "size"), fn, "size");
+  }
+  if (!mrb_undef_p(kw_values[0])) mode = mode_arg(mrb, kw_values[0], 1, fn);
+  if (!mrb_undef_p(kw_values[1])) cval = num_arg(mrb, kw_values[1], fn, "cval");
+  if (!mrb_undef_p(kw_values[2])) {
+    for (int ax = 0; ax < 2; ax++) {
+      origin[ax] = int_arg(mrb, axis_value(mrb, kw_values[2], ax, fn, "origin"), fn, "origin");
+    }
+  }
+  sfloat = sfloat_class(mrb);
+  gpu_mrb_collect_for(mrb);
+  return sfloat_result(mrb, sfloat,
+                       is_median ? gpu_img_median_filter(src, size, mode, cval, origin)
+                                 : gpu_img_uniform_filter(src, size, mode, cval, origin));
+}
+
+mrb_value image_uniform_filter(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  return rank_or_uniform(mrb, 0);
+}
+
+mrb_value image_median_filter(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  return rank_or_uniform(mrb, 1);
+}
+
+/* ---- shift, rotate and affine_transform ---- */
+
+/* GPU::Image.shift(image, shift, order: 1, mode: :constant, cval: 0.0) */
+mrb_value image_shift(mrb_state *mrb, mrb_value self) {
+  static const char fn[] = "shift";
+  mrb_value a, shift_v;
+  mrb_sym kw_names[3] = {
+    mrb_intern_lit(mrb, "order"), mrb_intern_lit(mrb, "mode"), mrb_intern_lit(mrb, "cval"),
+  };
+  mrb_value kw_values[3];
+  const mrb_kwargs kw = { 3, 0, kw_names, kw_values, NULL };
+  gpu_rt_buffer *src;
+  struct RClass *sfloat;
+  double shift[2], cval = 0.0;
+  long order = 1, mode = GPU_IMG_MODE_CONSTANT;
+
+  (void)self;
+  mrb_get_args(mrb, "oo:", &a, &shift_v, &kw);
+  src = image_nd_arg(mrb, a, fn);
+  for (int ax = 0; ax < 2; ax++) {
+    shift[ax] = num_arg(mrb, axis_value(mrb, shift_v, ax, fn, "shift"), fn, "shift");
+  }
+  if (!mrb_undef_p(kw_values[0])) order = int_arg(mrb, kw_values[0], fn, "order");
+  if (gpu_img_interp_order_check(fn, order) < 0) gpu_mrb_raise_last(mrb);
+  if (!mrb_undef_p(kw_values[1])) mode = mode_arg(mrb, kw_values[1], 0, fn);
+  if (!mrb_undef_p(kw_values[2])) cval = num_arg(mrb, kw_values[2], fn, "cval");
+
+  sfloat = sfloat_class(mrb);
+  gpu_mrb_collect_for(mrb);
+  return sfloat_result(mrb, sfloat, gpu_img_shift(src, shift, order, mode, cval));
+}
+
+/* GPU::Image.rotate(image, angle, reshape: true, order: 1, mode: :constant, cval: 0.0) */
+mrb_value image_rotate(mrb_state *mrb, mrb_value self) {
+  static const char fn[] = "rotate";
+  mrb_value a, angle_v;
+  mrb_sym kw_names[4] = {
+    mrb_intern_lit(mrb, "reshape"), mrb_intern_lit(mrb, "order"),
+    mrb_intern_lit(mrb, "mode"), mrb_intern_lit(mrb, "cval"),
+  };
+  mrb_value kw_values[4];
+  const mrb_kwargs kw = { 4, 0, kw_names, kw_values, NULL };
+  gpu_rt_buffer *src;
+  struct RClass *sfloat;
+  double angle, cval = 0.0;
+  long reshape = 1, order = 1, mode = GPU_IMG_MODE_CONSTANT;
+
+  (void)self;
+  mrb_get_args(mrb, "oo:", &a, &angle_v, &kw);
+  src = image_nd_arg(mrb, a, fn);
+  angle = num_arg(mrb, angle_v, fn, "angle");
+  if (!mrb_undef_p(kw_values[0])) reshape = mrb_test(kw_values[0]) ? 1 : 0;
+  if (!mrb_undef_p(kw_values[1])) order = int_arg(mrb, kw_values[1], fn, "order");
+  if (gpu_img_interp_order_check(fn, order) < 0) gpu_mrb_raise_last(mrb);
+  if (!mrb_undef_p(kw_values[2])) mode = mode_arg(mrb, kw_values[2], 0, fn);
+  if (!mrb_undef_p(kw_values[3])) cval = num_arg(mrb, kw_values[3], fn, "cval");
+
+  sfloat = sfloat_class(mrb);
+  gpu_mrb_collect_for(mrb);
+  return sfloat_result(mrb, sfloat, gpu_img_rotate(src, angle, reshape, order, mode, cval));
+}
+
+/* GPU::Image.affine_transform(image, matrix, offset: [0.0, 0.0], output_shape: nil,
+ *                             order: 1, mode: :constant, cval: 0.0) */
+mrb_value image_affine_transform(mrb_state *mrb, mrb_value self) {
+  static const char fn[] = "affine_transform";
+  mrb_value a, matrix_v;
+  mrb_sym kw_names[5] = {
+    mrb_intern_lit(mrb, "offset"), mrb_intern_lit(mrb, "output_shape"),
+    mrb_intern_lit(mrb, "order"), mrb_intern_lit(mrb, "mode"), mrb_intern_lit(mrb, "cval"),
+  };
+  mrb_value kw_values[5];
+  const mrb_kwargs kw = { 5, 0, kw_names, kw_values, NULL };
+  gpu_rt_buffer *src;
+  struct RClass *sfloat;
+  double matrix[4], offset[2] = { 0.0, 0.0 }, cval = 0.0;
+  int64_t out_h = -1, out_w = -1;
+  long order = 1, mode = GPU_IMG_MODE_CONSTANT;
+
+  (void)self;
+  mrb_get_args(mrb, "oo:", &a, &matrix_v, &kw);
+  src = image_nd_arg(mrb, a, fn);
+  if (!mrb_array_p(matrix_v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "%s: matrix must be a 2x2 Array of numbers, got %C",
+               fn, mrb_obj_class(mrb, matrix_v));
+  }
+  if (RARRAY_LEN(matrix_v) != 2) {
+    mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
+               "%s: matrix must be a 2x2 Array, got %i rows", fn, (mrb_int)RARRAY_LEN(matrix_v));
+  }
+  for (int r = 0; r < 2; r++) {
+    mrb_value row = mrb_ary_ref(mrb, matrix_v, r);
+    if (!mrb_array_p(row) || RARRAY_LEN(row) != 2) {
+      mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
+                 "%s: matrix must be a 2x2 Array of numbers", fn);
+    }
+    for (int col = 0; col < 2; col++) {
+      matrix[r * 2 + col] = num_arg(mrb, mrb_ary_ref(mrb, row, col), fn, "a matrix element");
+    }
+  }
+  if (!mrb_undef_p(kw_values[0])) {
+    for (int ax = 0; ax < 2; ax++) {
+      offset[ax] = num_arg(mrb, axis_value(mrb, kw_values[0], ax, fn, "offset"), fn, "offset");
+    }
+  }
+  if (!mrb_undef_p(kw_values[1]) && !mrb_nil_p(kw_values[1])) {
+    mrb_value sh = kw_values[1];
+    if (!mrb_array_p(sh)) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "%s: output_shape must be an Array of two Integers or nil, got %C",
+                 fn, mrb_obj_class(mrb, sh));
+    }
+    if (RARRAY_LEN(sh) != 2) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR,
+                 "%s: output_shape must be an Array of two Integers, got %i",
+                 fn, (mrb_int)RARRAY_LEN(sh));
+    }
+    out_h = int_arg(mrb, mrb_ary_ref(mrb, sh, 0), fn, "output_shape");
+    out_w = int_arg(mrb, mrb_ary_ref(mrb, sh, 1), fn, "output_shape");
+    if (out_h < 0 || out_w < 0) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR,
+                 "%s: output_shape dimensions must be 0 or more, got [%i, %i]",
+                 fn, (mrb_int)out_h, (mrb_int)out_w);
+    }
+  }
+  if (!mrb_undef_p(kw_values[2])) order = int_arg(mrb, kw_values[2], fn, "order");
+  if (gpu_img_interp_order_check(fn, order) < 0) gpu_mrb_raise_last(mrb);
+  if (!mrb_undef_p(kw_values[3])) mode = mode_arg(mrb, kw_values[3], 0, fn);
+  if (!mrb_undef_p(kw_values[4])) cval = num_arg(mrb, kw_values[4], fn, "cval");
+
+  sfloat = sfloat_class(mrb);
+  gpu_mrb_collect_for(mrb);
+  return sfloat_result(mrb, sfloat,
+                       gpu_img_affine_transform(src, matrix, offset, out_h, out_w, order, mode, cval));
 }

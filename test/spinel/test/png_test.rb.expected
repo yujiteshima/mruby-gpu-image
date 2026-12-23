@@ -64,3 +64,13 @@ rgb16x8_avg shape: [8, 16, 3]
 rgb16x8_avg pixels match: true
 == read_png: GPU pipeline integration
 cast and colormap shape: [16, 16, 3]
+== read_png: 16-bit PNG (GPU::UInt16)
+16-bit 2x2 class: GPU::UInt16
+16-bit 2x2 shape: [2, 2]
+16-bit 2x2 pixels: [[4660, 43981], [255, 65535]]
+gray16bit class/shape: ["GPU::UInt16", [10, 12]]
+rgb16bit class/shape: ["GPU::UInt16", [10, 8, 3]]
+rgba16bit class/shape: ["GPU::UInt16", [10, 8, 4]]
+gray16bit sum: 4455162
+rgb16bit sum: 6616405
+rgba16bit sum: 11152943

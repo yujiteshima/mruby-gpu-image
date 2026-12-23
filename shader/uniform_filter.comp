@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// uniform_filter: separable 1-D box mean filter along axis 0 (rows) or axis 1
+// (cols) for both 2-D [height, width] (channels = 1) and 3-D
+// [height, width, channels] float32 images.
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint MODE = 2u;      // 0..4 (filter mode)
+layout(constant_id = 1) const uint AXIS = 0u;      // 0: y, 1: x
+layout(constant_id = 2) const uint COPY_ONLY = 0u; // 1: copy input
+layout(constant_id = 3) const uint GENERAL = 0u;   // 1: kernel reaches > 1 period past edge
+
+layout(set = 0, binding = 0) readonly  buffer Src    { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst    { float dst[]; };
+layout(set = 0, binding = 2) readonly  buffer Params {
+    int k;
+    int left;
+    int pad0;
+    int pad1;
+} params;
+
+layout(push_constant) uniform PushConstants {
+    int width;
+    int height;
+    int channels;
+    uint cval; // float32 bits
+} pc;
+
+#include "ext_common.glsl"
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_WorkGroupID.y);
+    int c = int(gl_WorkGroupID.z);
+    if (x >= pc.width || y >= pc.height || c >= pc.channels) return;
+
+    int out_idx = (y * pc.width + x) * pc.channels + c;
+    if (COPY_ONLY != 0u) {
+        dst[out_idx] = src[out_idx];
+        return;
+    }
+
+    int k = params.k;
+    int left = params.left;
+    float cval = uintBitsToFloat(pc.cval);
+    bool gen = GENERAL != 0u;
+    float sum = 0.0;
+
+    if (AXIS == 0u) {
+        int col_off = x * pc.channels + c;
+        int row_stride = pc.width * pc.channels;
+        for (int i = 0; i < k; i++) {
+            int sy = y + i - left;
+            float v = src[ext_fold(sy, pc.height, MODE, gen) * row_stride + col_off];
+            if (MODE == EXT_CONSTANT && ext_outside(sy, pc.height)) v = cval;
+            sum += v;
+        }
+    } else {
+        int row_off = y * pc.width * pc.channels + c;
+        for (int i = 0; i < k; i++) {
+            int sx = x + i - left;
+            float v = src[row_off + ext_fold(sx, pc.width, MODE, gen) * pc.channels];
+            if (MODE == EXT_CONSTANT && ext_outside(sx, pc.width)) v = cval;
+            sum += v;
+        }
+    }
+
+    dst[out_idx] = sum / float(k);
+}

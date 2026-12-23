@@ -53,10 +53,10 @@ read_png bad Adler-32: ArgumentError: read_png: bad Adler-32 checksum
 read_png bad zlib header: ArgumentError: read_png: invalid zlib header checksum
 read_png zlib FDICT: ArgumentError: read_png: zlib preset dictionary is not supported
 read_png bad filter byte: ArgumentError: read_png: invalid PNG filter type 5 on row 0
-read_png 16-bit depth: ArgumentError: read_png: unsupported bit depth 16 (only 8-bit PNG is supported)
+read_png 4-bit depth: ArgumentError: read_png: unsupported bit depth 4 (only 8-bit and 16-bit PNG are supported)
 read_png interlaced: ArgumentError: read_png: interlaced PNG (method 1) is not supported
-read_png indexed color type: ArgumentError: read_png: unsupported color type 3 (only 8-bit grayscale, RGB and RGBA are supported)
-read_png gray+alpha color type: ArgumentError: read_png: unsupported color type 4 (only 8-bit grayscale, RGB and RGBA are supported)
+read_png indexed color type: ArgumentError: read_png: unsupported color type 3 (only 8-bit and 16-bit grayscale, RGB and RGBA are supported)
+read_png gray+alpha color type: ArgumentError: read_png: unsupported color type 4 (only 8-bit and 16-bit grayscale, RGB and RGBA are supported)
 read_png unknown critical chunk: ArgumentError: read_png: unsupported critical chunk FOOB
 read_png huge dimensions: ArgumentError: read_png: image 100000 x 100000 (4 channels) exceeds maximum size
 == gaussian_filter
@@ -64,7 +64,7 @@ nil: TypeError: the image must be a GPU::SFloat, got NilClass
 GPU::UInt8: TypeError: gaussian_filter: the image must be a GPU::SFloat, got GPU::UInt8 (uint8); GPU::SFloat.cast(image) converts it on the GPU
 a complex array: TypeError: the image must be a GPU::SFloat, got a complex array (GPU::SComplex); take its .real or its .magnitude first
 an array without a buffer (dup): TypeError: the image must be a GPU::SFloat, got GPU::SFloat
-three dimensions: GPU::ShapeError: the image must be two-dimensional, [height, width], got shape [2, 2, 2]
+four dimensions: GPU::ShapeError: the image must be two-dimensional, [height, width], or three-dimensional, [height, width, channels], got shape [1, 2, 2, 2]
 sigma "1": TypeError: gaussian_filter: sigma must be a number, got String
 sigma 2**64: TypeError: gaussian_filter: sigma must be a number, got Integer
 sigma of three: ArgumentError: gaussian_filter: sigma must be one value, or an Array of two (one for each axis); got an Array of 3
@@ -160,7 +160,7 @@ correlate: a [0, 3] image, a weight of 1e39: ArgumentError: correlate: the weigh
 == zoom
 nil: TypeError: the image must be a GPU::SFloat, got NilClass
 GPU::UInt8: TypeError: zoom: the image must be a GPU::SFloat, got GPU::UInt8 (uint8); GPU::SFloat.cast(image) converts it on the GPU
-three dimensions: GPU::ShapeError: the image must be two-dimensional, [height, width], got shape [2, 2, 2]
+four dimensions: GPU::ShapeError: the image must be two-dimensional, [height, width], or three-dimensional, [height, width, channels], got shape [1, 2, 2, 2]
 no order: 3, the default: ArgumentError: zoom: order 3 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear); 3 is the default, as in SciPy
 order nil: TypeError: zoom: order must be an Integer, got NilClass
 order 3: ArgumentError: zoom: order 3 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear)
@@ -184,3 +184,21 @@ zoom of three: ArgumentError: zoom: zoom must be one value, or an Array of two (
 zoom 3e6: GPU::ShapeError: zoom: an image may have at most 2147483647 pixels, got [12000000, 15000000]
 zoom [1, 4e6]: GPU::ShapeError: zoom: an image may be at most 16777215 pixels wide, got 20000000
 GPU::SFloat#zoom(2): order 3 given: ArgumentError: zoom: order 3 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear)
+== extended filters and geometric transforms
+uniform_filter(4-D): GPU::ShapeError: the image must be two-dimensional, [height, width], or three-dimensional, [height, width, channels], got shape [1, 2, 2, 2]
+uniform_filter(size 0): ArgumentError: uniform_filter: size must be 1 to 65535, got 0
+uniform_filter(origin 2 for size 3): ArgumentError: uniform_filter: origin 2 is out of range for size 3: it must be -1 to 1
+median_filter(12x11 > 121): ArgumentError: median_filter: window size [12, 11] exceeds maximum of 121 elements
+median_filter(size 0): ArgumentError: median_filter: size must be at least 1, got 0
+median_filter(origin 1 for size 2): ArgumentError: median_filter: origin 1 is out of range for size 2: it must be -1 to 0
+shift(order 2): ArgumentError: shift: order 2 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear)
+shift(order 7): ArgumentError: shift: order must be 0 to 5, got 7
+shift(NaN): ArgumentError: shift: shift must be a finite float32 value, got nan
+rotate(order 3): ArgumentError: rotate: order 3 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear)
+rotate(Infinity): ArgumentError: rotate: angle must be a finite number, got inf
+affine_transform(order 4): ArgumentError: affine_transform: order 4 (spline interpolation) is not available yet: give order: 0 (nearest) or order: 1 (linear)
+affine_transform(1 row): GPU::ShapeError: affine_transform: matrix must be a 2x2 Array, got 1 rows
+affine_transform(3 cols): GPU::ShapeError: affine_transform: matrix must be a 2x2 Array of numbers
+affine_transform(non-array matrix): TypeError: affine_transform: matrix must be a 2x2 Array of numbers, got Integer
+affine_transform(output_shape 3 elems): ArgumentError: affine_transform: output_shape must be an Array of two Integers, got 3
+affine_transform(negative output_shape): ArgumentError: affine_transform: output_shape dimensions must be 0 or more, got [-1, 2]

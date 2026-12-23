@@ -271,7 +271,10 @@ gpu_core_buffer *gpu_img_gaussian_filter(gpu_core_buffer *image, const double *s
   int64_t height, width;
   size_t n;
 
-  if (gpu_img_image_check(image) < 0) return NULL;
+  if (gpu_img_image_nd_check(image) < 0) return NULL;
+  if (gpu_core_buffer_ndim(image) == 3) {
+    return img_gaussian_filter_3d(image, sigma, order_arg, mode_arg, cval, truncate, radius_arg);
+  }
   if (!sigma || !order_arg || !mode_arg || !radius_arg) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "%s: an argument of two values is missing (NULL)", fn);
     return NULL;
@@ -474,19 +477,26 @@ long gpu_img_zoom_order_check(int64_t order, long given) {
 }
 
 long gpu_img_zoom_check(const gpu_core_buffer *image) {
-  if (gpu_img_image_check(image) < 0) return -1;
-  if ((uint64_t)gpu_core_buffer_dim(image, 0) * (uint64_t)gpu_core_buffer_dim(image, 1) >
-      (uint64_t)INT32_MAX) {
+  uint64_t pixels;
+  if (gpu_img_image_nd_check(image) < 0) return -1;
+  pixels = (uint64_t)gpu_core_buffer_dim(image, 0) * (uint64_t)gpu_core_buffer_dim(image, 1);
+  if (pixels > (uint64_t)INT32_MAX) {
     return img_shape_fail(image, "the image", "at most 2147483647 pixels");
+  }
+  if (gpu_core_buffer_ndim(image) == 3) {
+    uint64_t c = (uint64_t)gpu_core_buffer_dim(image, 2);
+    if (c > 0 && pixels > (uint64_t)INT32_MAX / c) {
+      return img_shape_fail(image, "the image", "at most 2147483647 elements");
+    }
   }
   return 0;
 }
 
 int64_t gpu_img_zoom_length(const gpu_core_buffer *image, long axis, double zoom) {
   long out;
-  if (gpu_img_image_check(image) < 0) return -1;
+  if (gpu_img_image_nd_check(image) < 0) return -1;
   if (axis != 0 && axis != 1) {
-    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom: no axis %ld of a two-dimensional image", axis);
+    return gpu_core_fail(GPU_CORE_ARGUMENT, "zoom: no axis %ld of an image", axis);
   }
   if (gpu_img_zoom_extent((long)gpu_core_buffer_dim(image, axis), zoom, &out) < 0) {
     return img_named_fail("zoom");
@@ -504,6 +514,9 @@ gpu_core_buffer *gpu_img_zoom(gpu_core_buffer *image, int64_t height, int64_t wi
   size_t n;
 
   if (gpu_img_zoom_check(image) < 0 || gpu_img_zoom_order_check(order, 1) < 0) return NULL;
+  if (gpu_core_buffer_ndim(image) == 3) {
+    return img_zoom_3d(image, height, width, order, mode, grid_mode, cval);
+  }
   if (height < 0 || width < 0 || height > INT32_MAX || width > INT32_MAX) {
     gpu_core_fail(GPU_CORE_ARGUMENT, "%s: no output of [%lld, %lld]", fn, (long long)height,
                   (long long)width);
