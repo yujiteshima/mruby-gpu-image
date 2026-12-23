@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// median_filter: 2-D spatial median filter for [height, width] (channels = 1)
+// and [height, width, channels] float32 images, matching scipy.ndimage:
+// for a window of n = sy * sx elements (1 <= n <= 121), returns the element
+// at index n / 2 in 0-based ascending sorted order (upper-middle when n is even).
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint MODE = 2u;    // 0..4 (filter mode)
+layout(constant_id = 1) const uint GENERAL = 0u; // 1: window reaches > 1 period past edge
+layout(constant_id = 2) const int CAP = 121;     // max elements bucket (9, 25, or 121)
+
+layout(set = 0, binding = 0) readonly  buffer Src    { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst    { float dst[]; };
+layout(set = 0, binding = 2) readonly  buffer Params {
+    int sy;
+    int sx;
+    int left_y;
+    int left_x;
+} params;
+
+layout(push_constant) uniform PushConstants {
+    int width;
+    int height;
+    int channels;
+    uint cval; // float32 bits
+} pc;
+
+#include "ext_common.glsl"
+
+float vals[CAP];
+
+void shell_pass(int n, int gap) {
+    for (int i = gap; i < n; i++) {
+        float tmp = vals[i];
+        int j = i;
+        while (j >= gap && vals[j - gap] > tmp) {
+            vals[j] = vals[j - gap];
+            j -= gap;
+        }
+        vals[j] = tmp;
+    }
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_WorkGroupID.y);
+    int c = int(gl_WorkGroupID.z);
+    if (x >= pc.width || y >= pc.height || c >= pc.channels) return;
+
+    int sy = params.sy;
+    int sx = params.sx;
+    int n = sy * sx;
+    int out_idx = (y * pc.width + x) * pc.channels + c;
+    if (n == 1) {
+        dst[out_idx] = src[out_idx];
+        return;
+    }
+
+    int left_y = params.left_y;
+    int left_x = params.left_x;
+    float cval = uintBitsToFloat(pc.cval);
+    bool gen = GENERAL != 0u;
+    int row_stride = pc.width * pc.channels;
+    int count = 0;
+
+    for (int ky = 0; ky < sy; ky++) {
+        int iy = y + ky - left_y;
+        bool oy_out = (MODE == EXT_CONSTANT) && ext_outside(iy, pc.height);
+        int ry = ext_fold(iy, pc.height, MODE, gen) * row_stride + c;
+        for (int kx = 0; kx < sx; kx++) {
+            int ix = x + kx - left_x;
+            float v = src[ry + ext_fold(ix, pc.width, MODE, gen) * pc.channels];
+            if (MODE == EXT_CONSTANT && (oy_out || ext_outside(ix, pc.width))) v = cval;
+            vals[count++] = v;
+        }
+    }
+
+    if (CAP > 57 && n > 57) shell_pass(n, 57);
+    if (CAP > 23 && n > 23) shell_pass(n, 23);
+    if (CAP > 10 && n > 10) shell_pass(n, 10);
+    if (CAP > 4 && n > 4) shell_pass(n, 4);
+    shell_pass(n, 1);
+
+    dst[out_idx] = vals[n / 2];
+}

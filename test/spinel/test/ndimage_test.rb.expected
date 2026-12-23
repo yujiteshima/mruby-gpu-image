@@ -45,3 +45,20 @@ order [0, 1] of a flat image is within 1e-5 of 0: 0
 radius [0, 2]: axis 0 untouched: 0
 [0, 4] image: shape: [0, 4]
 result class: GPU::SFloat
+== uniform_filter, median_filter, shift, rotate, affine_transform and 3-D
+uniform_filter size 2, constant, x4: [1, 3, 5, 7, 9, 7, 16, 20, 24, 28, 17, 36, 40, 44, 48, 27, 56, 60, 64, 68]
+uniform_filter 3-D shape: [3, 4, 3]
+median_filter 2x2 nearest: [1, 4, 2, 3]
+median_filter 1x4 nearest: [1, 2, 3, 4]
+median_filter 3-D shape: [3, 4, 3]
+shift [1, -1] order 0 constant: [0, 0, 0, 0, 0, 2, 3, 4, 5, 0, 7, 8, 9, 10, 0, 12, 13, 14, 15, 0]
+shift 3-D shape: [3, 4, 3]
+rotate 90 order 0 shape: [5, 4]
+rotate 90 order 0: [5, 10, 15, 20, 4, 9, 14, 19, 3, 8, 13, 18, 2, 7, 12, 17, 1, 6, 11, 16]
+rotate 90 reshape false: [0, 10, 15, 20, 0, 0, 9, 14, 19, 0, 0, 8, 13, 18, 0, 0, 7, 12, 17, 0]
+rotate 3-D 90 shape: [4, 3, 3]
+affine_transform identity+offset order 0: [0, 0, 0, 0, 0, 2, 3, 4, 5, 0, 7, 8, 9, 10, 0, 12, 13, 14, 15, 0]
+affine_transform output_shape: [2, 3, 3]
+gaussian_filter 3-D shape: [3, 4, 3]
+zoom 3-D shape: [6, 4, 3]
+methods match module: true

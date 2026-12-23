@@ -1,5 +1,6 @@
-/* png_read.c -- PNG decoding in the core: decode an 8-bit grayscale, RGB, or
- * RGBA PNG from memory or a file into a GPU::UInt8 buffer.
+/* png_read.c -- PNG decoding in the core: decode an 8-bit or 16-bit
+ * grayscale, RGB, or RGBA PNG from memory or a file into a GPU::UInt8 or
+ * GPU::UInt16 buffer.
  *
  * Self-contained plain C with no mruby, Spinel, Vulkan, zlib or libpng
  * headers: CRC-32, PNG chunk parsing, RFC 1950 zlib header and Adler-32,
@@ -641,6 +642,8 @@ typedef struct {
   uint32_t width;
   uint32_t height;
   uint32_t channels;
+  uint32_t bit_depth;
+  size_t bpp;
   size_t row_bytes;
   size_t raw_len;
   size_t pixel_bytes;
@@ -743,12 +746,12 @@ static long parse_png_chunks(const uint8_t *bytes, size_t size, png_info *info) 
       }
       else {
         return gpu_core_fail(GPU_CORE_ARGUMENT,
-                             "read_png: unsupported color type %u (only 8-bit grayscale, RGB and RGBA are supported)",
+                             "read_png: unsupported color type %u (only 8-bit and 16-bit grayscale, RGB and RGBA are supported)",
                              (unsigned)color_type);
       }
-      if (bit_depth != 8) {
+      if (bit_depth != 8 && bit_depth != 16) {
         return gpu_core_fail(GPU_CORE_ARGUMENT,
-                             "read_png: unsupported bit depth %u (only 8-bit PNG is supported)",
+                             "read_png: unsupported bit depth %u (only 8-bit and 16-bit PNG are supported)",
                              (unsigned)bit_depth);
       }
       if (interlace != 0) {
@@ -757,7 +760,9 @@ static long parse_png_chunks(const uint8_t *bytes, size_t size, png_info *info) 
                              (unsigned)interlace);
       }
 
-      row_bytes = (uint64_t)info->width * (uint64_t)info->channels;
+      info->bit_depth = (uint32_t)bit_depth;
+      info->bpp = (size_t)info->channels * (size_t)(bit_depth / 8u);
+      row_bytes = (uint64_t)info->width * (uint64_t)info->bpp;
       stride = row_bytes + 1u;
       if ((uint64_t)info->height > MAX_DECODE_RAW_BYTES / stride) {
         return gpu_core_fail(GPU_CORE_ARGUMENT,
@@ -913,7 +918,7 @@ gpu_core_buffer *gpu_img_png_decode(const void *data, int64_t size) {
   free(zbuf_owned);
   zbuf_owned = NULL;
 
-  if (unfilter_in_place(raw, info.height, info.row_bytes, info.channels) < 0) {
+  if (unfilter_in_place(raw, info.height, info.row_bytes, info.bpp) < 0) {
     free(raw);
     return NULL;
   }
@@ -921,7 +926,7 @@ gpu_core_buffer *gpu_img_png_decode(const void *data, int64_t size) {
   buf = gpu_core_buffer_create(
     info.pixel_bytes,
     GPU_CORE_BUFFER_STORAGE,
-    GPU_CORE_DTYPE_UINT8,
+    info.bit_depth == 16u ? GPU_CORE_DTYPE_UINT16 : GPU_CORE_DTYPE_UINT8,
     info.channels == 1u ? 2u : 3u,
     info.height,
     info.width,
@@ -939,7 +944,17 @@ gpu_core_buffer *gpu_img_png_decode(const void *data, int64_t size) {
     free(raw);
     return NULL;
   }
-  memcpy(mapped, raw, info.pixel_bytes);
+  if (info.bit_depth == 16u) {
+    /* Convert big-endian PNG 16-bit samples to host uint16_t. */
+    uint16_t *dst = (uint16_t *)mapped;
+    const size_t samples = info.pixel_bytes / 2u;
+    for (size_t i = 0; i < samples; i++) {
+      dst[i] = (uint16_t)(((uint16_t)raw[2u * i] << 8) | (uint16_t)raw[2u * i + 1u]);
+    }
+  }
+  else {
+    memcpy(mapped, raw, info.pixel_bytes);
+  }
   gpu_core_buffer_unmap(buf);
   free(raw);
   return buf;

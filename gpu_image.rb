@@ -36,14 +36,15 @@ module GPU
   # types are those of the header; a handle is a gpu_core_buffer *.
   module ImageNative
     # The version of gpu_image_core.h that this file was written against.
-    ffi_const :GPU_IMG_API_VERSION, 2    # (0 << 16) | 2
+    ffi_const :GPU_IMG_API_VERSION, 3    # (0 << 16) | 3
     ffi_func :gpu_img_api_version, [], :long
     ffi_func :gpu_img_check_core,  [], :long
     ffi_func :gpu_img_shutdown,    [], :void
 
     # Images
     ffi_const :GPU_IMG_TAG_COMPLEX, 1
-    ffi_func :gpu_img_image_check, [:ptr], :long
+    ffi_func :gpu_img_image_check,    [:ptr], :long
+    ffi_func :gpu_img_image_nd_check, [:ptr], :long
 
     # Colormaps. gpu_img_colormap_limits writes the limits to its last
     # argument, an IO::Buffer of two doubles.
@@ -81,6 +82,19 @@ module GPU
     ffi_func :gpu_img_zoom_check,       [:ptr], :long
     ffi_func :gpu_img_zoom_length,      [:ptr, :long, :double], :int64
     ffi_func :gpu_img_zoom,             [:ptr, :int64, :int64, :long, :long, :long, :double], :ptr
+
+    # Extended filters and geometric transforms (2-D [h, w] and 3-D [h, w, c]).
+    ffi_func :gpu_img_interp_order_check, [:str, :int64], :long
+    ffi_func :gpu_img_uniform_filter,
+             [:ptr, :int_array, :long, :double, :int_array], :ptr
+    ffi_func :gpu_img_median_filter,
+             [:ptr, :int_array, :long, :double, :int_array], :ptr
+    ffi_func :gpu_img_shift,
+             [:ptr, :float_array, :long, :long, :double], :ptr
+    ffi_func :gpu_img_rotate,
+             [:ptr, :double, :long, :long, :long, :double], :ptr
+    ffi_func :gpu_img_affine_transform,
+             [:ptr, :float_array, :float_array, :int64, :int64, :long, :long, :double], :ptr
   end
 
   # The core checks that the runtime's core is the version of its copy of
@@ -168,9 +182,9 @@ module GPU
       end
     end
 
-    # GPU::Image.read_png(path) -> GPU::UInt8: decode an 8-bit grayscale
-    # ([height, width]), RGB ([height, width, 3]), or RGBA ([height, width, 4])
-    # PNG file into a new GPU::UInt8 array.
+    # GPU::Image.read_png(path) -> GPU::UInt8 or GPU::UInt16: decode an 8-bit
+    # or 16-bit grayscale ([height, width]), RGB ([height, width, 3]), or RGBA
+    # ([height, width, 4]) PNG file.
     def self.read_png(path)
       if path.is_a?(String)
         raise ArgumentError, "string contains null byte" if path.include?("\0")
@@ -181,7 +195,11 @@ module GPU
           end
           GPU.raise_last
         end
-        GPU::NArray.wrap(GPU::UInt8, handle)
+        if GPU::Native.gpu_core_buffer_dtype(handle) == GPU::Native::GPU_CORE_DTYPE_UINT16
+          GPU::NArray.wrap(GPU::UInt16, handle)
+        else
+          GPU::NArray.wrap(GPU::UInt8, handle)
+        end
       else
         raise TypeError, "#{value_name(path)} cannot be converted to String"
       end
@@ -192,7 +210,7 @@ module GPU
     def self.gaussian_filter(image, sigma, order: NOT_GIVEN, mode: NOT_GIVEN, cval: NOT_GIVEN,
                              truncate: NOT_GIVEN, radius: NOT_GIVEN)
       fn = "gaussian_filter"
-      src = image_arg(image, fn)
+      src = image_nd_arg(image, fn)
       sigmas = []
       orders = []
       modes = []
@@ -235,7 +253,7 @@ module GPU
     def self.zoom(image, factor, order: NOT_GIVEN, mode: NOT_GIVEN, cval: NOT_GIVEN,
                   grid_mode: NOT_GIVEN)
       fn = "zoom"
-      src = image_arg(image, fn)
+      src = image_nd_arg(image, fn)
       given = order.equal?(NOT_GIVEN) ? 0 : 1
       o = given == 0 ? 3 : int_arg(order, fn, "order")
       GPU.raise_last if GPU::ImageNative.gpu_img_zoom_order_check(o, given) != 0
@@ -249,6 +267,104 @@ module GPU
       width = GPU::ImageNative.gpu_img_zoom_length(src, 1, num_arg(axis_value(factor, 1, fn, "zoom"), fn, "zoom"))
       GPU.raise_last if width < 0
       GPU::NArray.wrap(GPU::SFloat, GPU::ImageNative.gpu_img_zoom(src, height, width, o, m, grid, c))
+    end
+
+    # GPU::Image.uniform_filter(image, size, mode: :reflect, cval: 0.0, origin: 0)
+    def self.uniform_filter(image, size, mode: NOT_GIVEN, cval: NOT_GIVEN, origin: NOT_GIVEN)
+      rank_or_uniform(image, size, 0, mode, cval, origin)
+    end
+
+    # GPU::Image.median_filter(image, size, mode: :reflect, cval: 0.0, origin: 0)
+    def self.median_filter(image, size, mode: NOT_GIVEN, cval: NOT_GIVEN, origin: NOT_GIVEN)
+      rank_or_uniform(image, size, 1, mode, cval, origin)
+    end
+
+    # GPU::Image.shift(image, shift, order: 1, mode: :constant, cval: 0.0)
+    def self.shift(image, shift_val, order: NOT_GIVEN, mode: NOT_GIVEN, cval: NOT_GIVEN)
+      fn = "shift"
+      src = image_nd_arg(image, fn)
+      shifts = [
+        num_arg(axis_value(shift_val, 0, fn, "shift"), fn, "shift"),
+        num_arg(axis_value(shift_val, 1, fn, "shift"), fn, "shift"),
+      ]
+      o = order.equal?(NOT_GIVEN) ? 1 : int_arg(order, fn, "order")
+      GPU.raise_last if GPU::ImageNative.gpu_img_interp_order_check(fn, o) != 0
+      m = mode.equal?(NOT_GIVEN) ? GPU::ImageNative::GPU_IMG_MODE_CONSTANT : mode_arg(mode, 0, fn)
+      c = cval.equal?(NOT_GIVEN) ? 0.0 : num_arg(cval, fn, "cval")
+      GPU::NArray.wrap(GPU::SFloat, GPU::ImageNative.gpu_img_shift(src, shifts, o, m, c))
+    end
+
+    # GPU::Image.rotate(image, angle, reshape: true, order: 1, mode: :constant, cval: 0.0)
+    def self.rotate(image, angle, reshape: NOT_GIVEN, order: NOT_GIVEN, mode: NOT_GIVEN,
+                    cval: NOT_GIVEN)
+      fn = "rotate"
+      src = image_nd_arg(image, fn)
+      ang = num_arg(angle, fn, "angle")
+      resh = 1
+      if !reshape.equal?(NOT_GIVEN)
+        resh = reshape ? 1 : 0
+      end
+      o = order.equal?(NOT_GIVEN) ? 1 : int_arg(order, fn, "order")
+      GPU.raise_last if GPU::ImageNative.gpu_img_interp_order_check(fn, o) != 0
+      m = mode.equal?(NOT_GIVEN) ? GPU::ImageNative::GPU_IMG_MODE_CONSTANT : mode_arg(mode, 0, fn)
+      c = cval.equal?(NOT_GIVEN) ? 0.0 : num_arg(cval, fn, "cval")
+      GPU::NArray.wrap(GPU::SFloat, GPU::ImageNative.gpu_img_rotate(src, ang, resh, o, m, c))
+    end
+
+    # GPU::Image.affine_transform(image, matrix, offset: [0.0, 0.0], output_shape: nil,
+    #                             order: 1, mode: :constant, cval: 0.0)
+    def self.affine_transform(image, matrix, offset: NOT_GIVEN, output_shape: NOT_GIVEN,
+                              order: NOT_GIVEN, mode: NOT_GIVEN, cval: NOT_GIVEN)
+      fn = "affine_transform"
+      src = image_nd_arg(image, fn)
+      unless matrix.is_a?(Array)
+        raise TypeError, "#{fn}: matrix must be a 2x2 Array of numbers, got #{matrix.class}"
+      end
+      if matrix.size != 2
+        raise GPU::ShapeError, "#{fn}: matrix must be a 2x2 Array, got #{matrix.size} rows"
+      end
+      mat = []
+      r = 0
+      while r < 2
+        row = matrix[r]
+        unless row.is_a?(Array) && row.size == 2
+          raise GPU::ShapeError, "#{fn}: matrix must be a 2x2 Array of numbers"
+        end
+        mat << num_arg(row[0], fn, "a matrix element")
+        mat << num_arg(row[1], fn, "a matrix element")
+        r += 1
+      end
+      off = [0.0, 0.0]
+      unless offset.equal?(NOT_GIVEN)
+        off = [
+          num_arg(axis_value(offset, 0, fn, "offset"), fn, "offset"),
+          num_arg(axis_value(offset, 1, fn, "offset"), fn, "offset"),
+        ]
+      end
+      out_h = -1
+      out_w = -1
+      if !output_shape.equal?(NOT_GIVEN) && !output_shape.nil?
+        unless output_shape.is_a?(Array)
+          raise TypeError,
+                "#{fn}: output_shape must be an Array of two Integers or nil, got #{output_shape.class}"
+        end
+        if output_shape.size != 2
+          raise ArgumentError,
+                "#{fn}: output_shape must be an Array of two Integers, got #{output_shape.size}"
+        end
+        out_h = int_arg(output_shape[0], fn, "output_shape")
+        out_w = int_arg(output_shape[1], fn, "output_shape")
+        if out_h < 0 || out_w < 0
+          raise ArgumentError,
+                "#{fn}: output_shape dimensions must be 0 or more, got [#{out_h}, #{out_w}]"
+        end
+      end
+      o = order.equal?(NOT_GIVEN) ? 1 : int_arg(order, fn, "order")
+      GPU.raise_last if GPU::ImageNative.gpu_img_interp_order_check(fn, o) != 0
+      m = mode.equal?(NOT_GIVEN) ? GPU::ImageNative::GPU_IMG_MODE_CONSTANT : mode_arg(mode, 0, fn)
+      c = cval.equal?(NOT_GIVEN) ? 0.0 : num_arg(cval, fn, "cval")
+      GPU::NArray.wrap(GPU::SFloat,
+                       GPU::ImageNative.gpu_img_affine_transform(src, mat, off, out_h, out_w, o, m, c))
     end
 
     # --- What the functions above share: the reading of the arguments, with
@@ -326,8 +442,30 @@ module GPU
       handle
     end
 
-    # The image of gaussian_filter, correlate, convolve and zoom: a
-    # two-dimensional GPU::SFloat. Another dtype gets a hint.
+    # uniform_filter (is_median 0) and median_filter (1).
+    def self.rank_or_uniform(image, size, is_median, mode, cval, origin)
+      fn = is_median == 1 ? "median_filter" : "uniform_filter"
+      src = image_nd_arg(image, fn)
+      sizes = [
+        int_arg(axis_value(size, 0, fn, "size"), fn, "size"),
+        int_arg(axis_value(size, 1, fn, "size"), fn, "size"),
+      ]
+      m = mode.equal?(NOT_GIVEN) ? GPU::ImageNative::GPU_IMG_MODE_REFLECT : mode_arg(mode, 1, fn)
+      c = cval.equal?(NOT_GIVEN) ? 0.0 : num_arg(cval, fn, "cval")
+      origins = [0, 0]
+      unless origin.equal?(NOT_GIVEN)
+        origins = [
+          int_arg(axis_value(origin, 0, fn, "origin"), fn, "origin"),
+          int_arg(axis_value(origin, 1, fn, "origin"), fn, "origin"),
+        ]
+      end
+      handle = is_median == 1 ?
+                 GPU::ImageNative.gpu_img_median_filter(src, sizes, m, c, origins) :
+                 GPU::ImageNative.gpu_img_uniform_filter(src, sizes, m, c, origins)
+      GPU::NArray.wrap(GPU::SFloat, handle)
+    end
+
+    # The image of correlate and convolve: a two-dimensional GPU::SFloat.
     def self.image_arg(obj, fn)
       if GPU::NArray.buffer?(obj)
         d = GPU::Native.gpu_core_buffer_dtype(obj.handle)
@@ -339,6 +477,22 @@ module GPU
       end
       handle = array_arg(obj, GPU::Native::GPU_CORE_DTYPE_FLOAT32, "SFloat", "the image")
       GPU.raise_last if GPU::ImageNative.gpu_img_image_check(handle) != 0
+      handle
+    end
+
+    # The image of gaussian_filter, zoom, uniform_filter, median_filter, shift,
+    # rotate and affine_transform: a 2-D [h, w] or 3-D [h, w, c] GPU::SFloat.
+    def self.image_nd_arg(obj, fn)
+      if GPU::NArray.buffer?(obj)
+        d = GPU::Native.gpu_core_buffer_dtype(obj.handle)
+        if d != GPU::Native::GPU_CORE_DTYPE_FLOAT32
+          raise TypeError,
+                "#{fn}: the image must be a GPU::SFloat, got #{obj.class} " \
+                "(#{GPU::Native.gpu_core_dtype_name(d)}); GPU::SFloat.cast(image) converts it on the GPU"
+        end
+      end
+      handle = array_arg(obj, GPU::Native::GPU_CORE_DTYPE_FLOAT32, "SFloat", "the image")
+      GPU.raise_last if GPU::ImageNative.gpu_img_image_nd_check(handle) != 0
       handle
     end
 
@@ -438,8 +592,9 @@ module GPU
       v.class.to_s
     end
 
-    private_class_method :filter, :array_arg, :image_arg, :colormap_index, :limit_arg, :num_arg,
-                         :int_arg, :axis_value, :mode_arg, :int64?, :value_name
+    private_class_method :filter, :rank_or_uniform, :array_arg, :image_arg, :image_nd_arg,
+                         :colormap_index, :limit_arg, :num_arg, :int_arg, :axis_value, :mode_arg,
+                         :int64?, :value_name
   end
 
   # Spinel runs no final functions of gems, as mruby does. The core gives its

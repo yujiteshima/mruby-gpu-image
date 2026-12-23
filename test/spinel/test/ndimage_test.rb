@@ -177,3 +177,31 @@ show "radius [0, 2]: axis 0 untouched",
      close_to(GPU::Image.gaussian_filter(GPU::SFloat.new(3, 1).seq(1), 1.0, radius: [0, 2]), [[1.0], [2.0], [3.0]], 1.0e-6)
 show "[0, 4] image: shape", GPU::Image.gaussian_filter(GPU::SFloat.new(0, 4), 1.0).shape
 show "result class", g.class
+
+puts "== uniform_filter, median_filter, shift, rotate, affine_transform and 3-D"
+rgb = GPU::SFloat.new(3, 4, 3).seq(1)
+show "uniform_filter size 2, constant, x4", ints(GPU::Image.uniform_filter(img, 2, mode: :constant), 4)
+show "uniform_filter 3-D shape", GPU::Image.uniform_filter(rgb, 3).shape
+show "median_filter 2x2 nearest", ints(GPU::Image.median_filter(GPU::SFloat.cast([[1, 4], [2, 3]]), 2, mode: :nearest), 1)
+show "median_filter 1x4 nearest", ints(GPU::Image.median_filter(GPU::SFloat.cast([[1, 2, 3, 4]]), [1, 4], mode: :nearest), 1)
+show "median_filter 3-D shape", GPU::Image.median_filter(rgb, 3).shape
+show "shift [1, -1] order 0 constant", ints(GPU::Image.shift(img, [1, -1], order: 0, mode: :constant, cval: 0), 1)
+show "shift 3-D shape", GPU::Image.shift(rgb, [0.5, -0.5]).shape
+show "rotate 90 order 0 shape", GPU::Image.rotate(img, 90, order: 0).shape
+show "rotate 90 order 0", ints(GPU::Image.rotate(img, 90, order: 0), 1)
+show "rotate 90 reshape false", ints(GPU::Image.rotate(img, 90, reshape: false, order: 0), 1)
+show "rotate 3-D 90 shape", GPU::Image.rotate(rgb, 90, order: 0).shape
+show "affine_transform identity+offset order 0",
+     ints(GPU::Image.affine_transform(img, [[1, 0], [0, 1]], offset: [-1, 1], order: 0, mode: :constant, cval: 0), 1)
+show "affine_transform output_shape", GPU::Image.affine_transform(rgb, [[1, 0], [0, 1]], output_shape: [2, 3]).shape
+show "gaussian_filter 3-D shape", GPU::Image.gaussian_filter(rgb, 1.0).shape
+show "zoom 3-D shape", GPU::Image.zoom(rgb, [2, 1], order: 0).shape
+m1 = same(img.uniform_filter(3), GPU::Image.uniform_filter(img, 3))
+m2 = same(img.median_filter(3), GPU::Image.median_filter(img, 3))
+m3 = same(img.shift([1, 0], order: 1), GPU::Image.shift(img, [1, 0]))
+m4 = same(img.rotate(90, order: 0), GPU::Image.rotate(img, 90, order: 0))
+mat = [[1, 0], [0, 1]]
+off = [0.5, -0.5]
+m5 = same(img.affine_transform(mat, offset: off),
+          GPU::Image.affine_transform(img, mat, offset: off))
+show "methods match module", m1 && m2 && m3 && m4 && m5

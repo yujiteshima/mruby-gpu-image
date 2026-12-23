@@ -49,6 +49,17 @@ mrb_value image_zoom(mrb_state *mrb, mrb_value self);
 mrb_value image_correlate(mrb_state *mrb, mrb_value self);
 /* GPU::Image.convolve(image, weights, mode: :reflect, cval: 0.0, origin: 0) */
 mrb_value image_convolve(mrb_state *mrb, mrb_value self);
+/* GPU::Image.uniform_filter(image, size, mode: :reflect, cval: 0.0, origin: 0) */
+mrb_value image_uniform_filter(mrb_state *mrb, mrb_value self);
+/* GPU::Image.median_filter(image, size, mode: :reflect, cval: 0.0, origin: 0) */
+mrb_value image_median_filter(mrb_state *mrb, mrb_value self);
+/* GPU::Image.shift(image, shift, order: 1, mode: :constant, cval: 0.0) */
+mrb_value image_shift(mrb_state *mrb, mrb_value self);
+/* GPU::Image.rotate(image, angle, reshape: true, order: 1, mode: :constant, cval: 0.0) */
+mrb_value image_rotate(mrb_state *mrb, mrb_value self);
+/* GPU::Image.affine_transform(image, matrix, offset: [0.0, 0.0], output_shape: nil,
+ *                             order: 1, mode: :constant, cval: 0.0) */
+mrb_value image_affine_transform(mrb_state *mrb, mrb_value self);
 
 /* ---- png.c ---- */
 

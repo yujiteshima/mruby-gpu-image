@@ -28,9 +28,14 @@ It builds on [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtim
 | `GPU::Image.colormaps` | the names: `[:gray, :viridis, :magma, :inferno, :plasma]` |
 | `GPU::Image.write_png(path, img)` | writes a `GPU::UInt8` of shape `[height, width]` (gray) or `[height, width, 3]` (RGB) as a PNG file, and returns the number of bytes written |
 | `GPU::Image.encode_png(img)` | the same file as a `String`, for a socket or an HTTP response |
-| `GPU::Image.read_png(path)` | reads a non-interlaced 8-bit PNG file into a `GPU::UInt8` of shape `[height, width]` (gray), `[height, width, 3]` (RGB) or `[height, width, 4]` (RGBA) |
-| `GPU::Image.gaussian_filter(a, sigma, order: 0, mode: :reflect, cval: 0.0, truncate: 4.0, radius: nil)` | SciPy's `gaussian_filter` of a `GPU::SFloat` of shape `[height, width]`: a new `GPU::SFloat` of that shape |
-| `GPU::Image.zoom(a, zoom, order: 3, mode: :constant, cval: 0.0, grid_mode: false)` | SciPy's `zoom`, with `order: 0` (nearest) or `order: 1` (linear) for now |
+| `GPU::Image.read_png(path)` | reads a non-interlaced 8-bit (`GPU::UInt8`) or 16-bit (`GPU::UInt16`) PNG file of shape `[height, width]` (gray), `[height, width, 3]` (RGB) or `[height, width, 4]` (RGBA) |
+| `GPU::Image.gaussian_filter(a, sigma, order: 0, mode: :reflect, cval: 0.0, truncate: 4.0, radius: nil)` | SciPy's `gaussian_filter` of a `GPU::SFloat` of shape `[height, width]` or `[height, width, channels]`: a new `GPU::SFloat` of that shape |
+| `GPU::Image.zoom(a, zoom, order: 3, mode: :constant, cval: 0.0, grid_mode: false)` | SciPy's `zoom` on `[h, w]` or `[h, w, c]`, with `order: 0` (nearest) or `order: 1` (linear) for now |
+| `GPU::Image.uniform_filter(a, size, mode: :reflect, cval: 0.0, origin: 0)` | SciPy's separable box mean filter on `[h, w]` or `[h, w, c]` |
+| `GPU::Image.median_filter(a, size, mode: :reflect, cval: 0.0, origin: 0)` | SciPy's 2-D spatial median filter (`sy * sx <= 121`, sorted rank `n / 2`) on `[h, w]` or `[h, w, c]` |
+| `GPU::Image.shift(a, shift, order: 1, mode: :constant, cval: 0.0)` | SciPy's `shift` (`order: 0` or `1`, all 7 modes) on `[h, w]` or `[h, w, c]` |
+| `GPU::Image.rotate(a, angle, reshape: true, order: 1, mode: :constant, cval: 0.0)` | SciPy's `rotate` (degrees counterclockwise, `order: 0` or `1`) on `[h, w]` or `[h, w, c]` |
+| `GPU::Image.affine_transform(a, matrix, offset: [0.0, 0.0], output_shape: nil, order: 1, mode: :constant, cval: 0.0)` | SciPy's `affine_transform` (`2x2` matrix, `order: 0` or `1`, all 7 modes) on `[h, w]` or `[h, w, c]` |
 | `GPU::Image.correlate(a, weights, mode: :reflect, cval: 0.0, origin: 0)` | SciPy's `correlate` with a small kernel: nested Arrays or a `GPU::SFloat` |
 | `GPU::Image.convolve(a, weights, mode: :reflect, cval: 0.0, origin: 0)` | SciPy's `convolve` |
 
@@ -41,10 +46,15 @@ The same as methods on the arrays, so that a result can be saved in one chain, `
 | `GPU::SFloat#colormap(name = :viridis, vmin: nil, vmax: nil)` | `GPU::Image.colormap(self, name, vmin: vmin, vmax: vmax)` |
 | `GPU::SFloat#gaussian_filter(sigma, ...)` | `GPU::Image.gaussian_filter(self, sigma, ...)`, with the same keywords |
 | `GPU::SFloat#zoom(zoom, ...)` | `GPU::Image.zoom(self, zoom, ...)` |
+| `GPU::SFloat#uniform_filter(size, ...)` | `GPU::Image.uniform_filter(self, size, ...)` |
+| `GPU::SFloat#median_filter(size, ...)` | `GPU::Image.median_filter(self, size, ...)` |
+| `GPU::SFloat#shift(shift, ...)` | `GPU::Image.shift(self, shift, ...)` |
+| `GPU::SFloat#rotate(angle, ...)` | `GPU::Image.rotate(self, angle, ...)` |
+| `GPU::SFloat#affine_transform(matrix, ...)` | `GPU::Image.affine_transform(self, matrix, ...)` |
 | `GPU::UInt8#write_png(path)` | `GPU::Image.write_png(path, self)` |
 | `GPU::UInt8#encode_png` | `GPU::Image.encode_png(self)` |
 
-**This gem reopens two classes of mruby-gpu-narray**, `GPU::SFloat` and `GPU::UInt8`, to add these five methods ([mrblib/image.rb](mrblib/image.rb), [mrblib/ndimage.rb](mrblib/ndimage.rb)). It changes nothing else in them. Each method only calls the function next to it, so the results and the errors are the function's: `GPU::ShapeError` for an array whose shape is not an image's, for example. The other array classes do not get the methods, and calling one there is a `NoMethodError`. `correlate` and `convolve` are not methods: NumPy has one-dimensional functions of those names, and an array method should not look like them.
+**This gem reopens two classes of mruby-gpu-narray**, `GPU::SFloat` and `GPU::UInt8`, to add these methods ([mrblib/image.rb](mrblib/image.rb), [mrblib/ndimage.rb](mrblib/ndimage.rb)). It changes nothing else in them. Each method only calls the function next to it, so the results and the errors are the function's: `GPU::ShapeError` for an array whose shape is not an image's, for example. The other array classes do not get the methods, and calling one there is a `NoMethodError`. `correlate` and `convolve` are not methods: NumPy has one-dimensional functions of those names, and an array method should not look like them.
 
 [docs/numpy-mapping.md](docs/numpy-mapping.md) maps these to scipy.ndimage, CuPy, matplotlib and Pillow.
 
@@ -86,13 +96,13 @@ img = GPU::Image.read_png("out.png")    # => GPU::UInt8 of shape [height, width,
 
 `write_png` and `encode_png` produce an 8-bit grayscale PNG for the shape `[height, width]`, and an 8-bit RGB PNG for `[height, width, 3]`. An existing file is replaced.
 
-`read_png` decodes a non-interlaced 8-bit PNG file directly into a new `GPU::UInt8` array without zlib or libpng:
+`read_png` decodes a non-interlaced 8-bit or 16-bit PNG file directly into a new `GPU::UInt8` (8-bit) or `GPU::UInt16` (16-bit, converted from big-endian to host byte order) array without zlib or libpng:
 
-- Color type 0 (8-bit grayscale) → `[height, width]`
-- Color type 2 (8-bit truecolor RGB) → `[height, width, 3]`
-- Color type 6 (8-bit truecolor + alpha RGBA) → `[height, width, 4]`
+- Color type 0 (grayscale) → `[height, width]`
+- Color type 2 (truecolor RGB) → `[height, width, 3]`
+- Color type 6 (truecolor + alpha RGBA) → `[height, width, 4]`
 
-It verifies the PNG signature, every chunk's CRC-32, the zlib header and Adler-32 checksum, and supports stored, fixed Huffman and dynamic Huffman DEFLATE blocks, multiple consecutive `IDAT` chunks, all five PNG scanline filters (None, Sub, Up, Average and Paeth), and skipping ancillary chunks (plus optional `PLTE` on RGB/RGBA). Unsupported formats (interlaced Adam7, bit depths other than 8, indexed palette or grayscale+alpha color types, unknown critical chunks) and corrupt or truncated files raise `ArgumentError`. A file that cannot be opened or read raises `SystemCallError` (`Errno::ENOENT`, ...) in a build with mruby-errno, and `RuntimeError` otherwise. Non-String paths raise `TypeError`, and paths containing a NUL byte raise `ArgumentError`.
+It verifies the PNG signature, every chunk's CRC-32, the zlib header and Adler-32 checksum, and supports stored, fixed Huffman and dynamic Huffman DEFLATE blocks, multiple consecutive `IDAT` chunks, all five PNG scanline filters (None, Sub, Up, Average and Paeth, with `bpp = channels * (bit_depth / 8)`), and skipping ancillary chunks (plus optional `PLTE` on RGB/RGBA). Unsupported formats (interlaced Adam7, bit depths other than 8 or 16, indexed palette or grayscale+alpha color types, unknown critical chunks) and corrupt or truncated files raise `ArgumentError`. A file that cannot be opened or read raises `SystemCallError` (`Errno::ENOENT`, ...) in a build with mruby-errno, and `RuntimeError` otherwise. Non-String paths raise `TypeError`, and paths containing a NUL byte raise `ArgumentError`.
 
 Two limits to know for output:
 
@@ -367,9 +377,11 @@ What stays in the binding is what needs Ruby: a Symbol or a String for a name, I
 ### What is fixed, and what is open
 
 - The input of `colormap` is float32 with two dimensions. Other dtypes and shapes can be allowed later.
-- Reversed colormaps (`viridis_r`), a `bad:` color for NaN, writing RGBA PNGs, and 16-bit, indexed or interlaced PNGs are not there.
-- The filters and `zoom` take float32 with two dimensions. `GPU::UInt8` in and out, as SciPy does it, and more dimensions can come later.
-- `zoom` with `order:` 2 to 5 (B-splines, with SciPy's prefilter), and scipy.ndimage's other functions (`uniform_filter`, `median_filter`, `shift`, `rotate`, `affine_transform`, ...) are not there.
+- Reversed colormaps (`viridis_r`), a `bad:` color for NaN, writing RGBA or 16-bit PNGs, and reading indexed or interlaced PNGs are not there.
+- `correlate` and `convolve` take float32 with two dimensions; `gaussian_filter`, `zoom`, `uniform_filter`, `median_filter`, `shift`, `rotate` and `affine_transform` take float32 `[h, w]` or `[h, w, c]`. `GPU::UInt8` in and out, as SciPy does it, can come later.
+- `zoom`, `shift`, `rotate` and `affine_transform` support `order: 0` (nearest) and `order: 1` (bilinear); orders 2 to 5 (B-splines, with SciPy's prefilter) raise `ArgumentError`.
+- `median_filter` matches `scipy.ndimage.median_filter` (returning sorted index `n / 2`, including upper-middle for even windows) for window sizes up to 121 elements (`sy * sx <= 121`).
+- `shift`, `rotate` and `affine_transform` evaluate output-to-input coordinates in float32 inside `shader/affine.comp` (Vulkan 1.1 devices need not support `shaderFloat64`). Multiples of 90° and exact representable shifts are exact; arbitrary rotations/affines can differ slightly near half-integer rounding boundaries for `order: 0`.
 - On the Raspberry Pi 5, a kernel of more than one row and one column is slow in two cases, because its unrolled code does not fit in 4 threads and V3D's compiler rolls the loops up again. With a `GPU::SFloat` kernel the shader tests each weight as it runs, and `convolve(frame, 5x5)` takes 69 ms with one, against 10 ms with an Array; the host could make the mask from the kernel only by reading it back, which would end the batch. In mode `constant` each tap is tested against the edge, and `correlate` 3 × 3 takes 23.7 ms and `convolve` 5 × 5 69 ms. Splitting such a kernel into rows, each a pass of one row, may fit.
 - `zoom` with `order: 1` runs 2 threads on V3D (51 temporaries), and a kernel larger than the image, which loops with the general fold, also 2.
 - The loop over a kernel of more than one row and one column (more than 64 weights, or larger than the image) divides each tap's index to find its row and column.

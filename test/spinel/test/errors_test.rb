@@ -118,10 +118,10 @@ begin
           "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01" \
           "\x08\x00\x00\x00\x00\x3a\x7e\x9b\x55\x00\x00\x00\x0a\x49\x44\x41\x54\x78\x9c\x63\xad\x07\x00\x00" \
           "\x8b\x00\x85\xfc\x51\x0d\xb4\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82")
-  try_png("read_png 16-bit depth", err_file,
+  try_png("read_png 4-bit depth", err_file,
           "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01" \
-          "\x10\x00\x00\x00\x00\x6a\xee\x47\x16\x00\x00\x00\x0b\x49\x44\x41\x54\x78\x9c\x63\x10\x32\x01\x00" \
-          "\x00\x5b\x00\x47\x96\xfb\x1b\x65\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82")
+          "\x04\x00\x00\x00\x00\xff\x8e\x76\x54\x00\x00\x00\x0a\x49\x44\x41\x54\x78\x9c\x63\x08\x00\x00\x00" \
+          "\x52\x00\x51\xf7\x21\xd9\xb7\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82")
   try_png("read_png interlaced", err_file,
           "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01" \
           "\x08\x00\x00\x00\x01\x4d\x79\xab\xc3\x00\x00\x00\x0a\x49\x44\x41\x54\x78\x9c\x63\xa8\x07\x00\x00" \
@@ -153,7 +153,7 @@ try("nil") { GPU::Image.gaussian_filter(nil, 1.0) }
 try("GPU::UInt8") { GPU::Image.gaussian_filter(u8, 1.0) }
 try("a complex array") { GPU::Image.gaussian_filter(spectrum, 1.0) }
 try("an array without a buffer (dup)") { GPU::Image.gaussian_filter(copy, 1.0) }
-try("three dimensions") { GPU::Image.gaussian_filter(cube, 1.0) }
+try("four dimensions") { GPU::Image.gaussian_filter(GPU::SFloat.new(1, 2, 2, 2), 1.0) }
 try("sigma \"1\"") { GPU::Image.gaussian_filter(img, "1") }
 try("sigma 2**64") { GPU::Image.gaussian_filter(img, big) }
 try("sigma of three") { GPU::Image.gaussian_filter(img, [1, 2, 3]) }
@@ -243,7 +243,7 @@ try("correlate: a [0, 3] image, a weight of 1e39") { GPU::Image.correlate(GPU::S
 puts "== zoom"
 try("nil") { GPU::Image.zoom(nil, 2) }
 try("GPU::UInt8") { GPU::Image.zoom(u8, 2, order: 0) }
-try("three dimensions") { GPU::Image.zoom(cube, 2, order: 0) }
+try("four dimensions") { GPU::Image.zoom(GPU::SFloat.new(1, 2, 2, 2), 2, order: 0) }
 try("no order: 3, the default") { GPU::Image.zoom(img, 2) }
 try("order nil") { GPU::Image.zoom(img, 2, order: nil) }
 try("order 3") { GPU::Image.zoom(img, 2, order: 3) }
@@ -267,3 +267,22 @@ try("zoom of three") { GPU::Image.zoom(img, [1, 2, 3], order: 0) }
 try("zoom 3e6") { GPU::Image.zoom(GPU::SFloat.new(4, 5), 3.0e6, order: 0) }
 try("zoom [1, 4e6]") { GPU::Image.zoom(img, [1, 4000000], order: 0) }
 try("GPU::SFloat#zoom(2): order 3 given") { img.zoom(2) }
+
+puts "== extended filters and geometric transforms"
+try("uniform_filter(4-D)") { GPU::Image.uniform_filter(GPU::SFloat.new(1, 2, 2, 2), 3) }
+try("uniform_filter(size 0)") { GPU::Image.uniform_filter(img, 0) }
+try("uniform_filter(origin 2 for size 3)") { GPU::Image.uniform_filter(img, 3, origin: 2) }
+try("median_filter(12x11 > 121)") { GPU::Image.median_filter(img, [12, 11]) }
+try("median_filter(size 0)") { GPU::Image.median_filter(img, 0) }
+try("median_filter(origin 1 for size 2)") { GPU::Image.median_filter(img, 2, origin: 1) }
+try("shift(order 2)") { GPU::Image.shift(img, [1, 1], order: 2) }
+try("shift(order 7)") { GPU::Image.shift(img, [1, 1], order: 7) }
+try("shift(NaN)") { GPU::Image.shift(img, [0.0 / 0.0, 0]) }
+try("rotate(order 3)") { GPU::Image.rotate(img, 45, order: 3) }
+try("rotate(Infinity)") { GPU::Image.rotate(img, 1.0 / 0.0) }
+try("affine_transform(order 4)") { GPU::Image.affine_transform(img, [[1, 0], [0, 1]], order: 4) }
+try("affine_transform(1 row)") { GPU::Image.affine_transform(img, [[1, 0]]) }
+try("affine_transform(3 cols)") { GPU::Image.affine_transform(img, [[1, 0, 0], [0, 1, 0]]) }
+try("affine_transform(non-array matrix)") { GPU::Image.affine_transform(img, 1) }
+try("affine_transform(output_shape 3 elems)") { GPU::Image.affine_transform(img, [[1, 0], [0, 1]], output_shape: [2, 2, 1]) }
+try("affine_transform(negative output_shape)") { GPU::Image.affine_transform(img, [[1, 0], [0, 1]], output_shape: [-1, 2]) }

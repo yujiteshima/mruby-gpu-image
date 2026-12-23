@@ -358,3 +358,35 @@ show "rgb16x8_avg pixels match", mb_got.to_a == mb_want
 puts "== read_png: GPU pipeline integration"
 g_loaded = GPU::Image.read_png(File.join(REFERENCE, "gray16.png"))
 show "cast and colormap shape", GPU::SFloat.cast(g_loaded).colormap(:viridis).shape
+
+puts "== read_png: 16-bit PNG (GPU::UInt16)"
+g16_path = File.join(FORM_OUT, "gray16bit_2x2.png")
+File.open(g16_path, "wb") do |f|
+  f.write("\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x02" \
+          "\x10\x00\x00\x00\x00\x07\x4d\x8e\xbb\x00\x00\x00\x12\x49\x44\x41\x54\x78\xda\x63\x10\x32\x59\x7d" \
+          "\x96\x91\xe1\xff\x7f\x06\x00\x10\xc7\x03\xbe\xe0\x37\x83\xa2\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82")
+end
+g16_got = GPU::Image.read_png(g16_path)
+show "16-bit 2x2 class", g16_got.class
+show "16-bit 2x2 shape", g16_got.shape
+show "16-bit 2x2 pixels", g16_got.to_a
+fixtures_dir = File.join(ROOT, "test", "fixtures")
+g16_full = GPU::Image.read_png(File.join(fixtures_dir, "gray16bit.png"))
+rgb16_full = GPU::Image.read_png(File.join(fixtures_dir, "rgb16bit.png"))
+rgba16_full = GPU::Image.read_png(File.join(fixtures_dir, "rgba16bit.png"))
+show "gray16bit class/shape", [g16_full.class.to_s, g16_full.shape]
+show "rgb16bit class/shape", [rgb16_full.class.to_s, rgb16_full.shape]
+show "rgba16bit class/shape", [rgba16_full.class.to_s, rgba16_full.shape]
+def sum_all(a)
+  list = a.to_a.flatten
+  total = 0
+  i = 0
+  while i < list.size
+    total += list[i]
+    i += 1
+  end
+  total
+end
+show "gray16bit sum", sum_all(g16_full)
+show "rgb16bit sum", sum_all(rgb16_full)
+show "rgba16bit sum", sum_all(rgba16_full)

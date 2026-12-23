@@ -72,9 +72,11 @@ extern "C" {
  *
  *   0.1  initial core: colormap, PNG encode/write, gaussian_filter, correlate,
  *        convolve and zoom
- *   0.2  PNG decode/read: gpu_img_png_decode, gpu_img_png_read */
+ *   0.2  PNG decode/read: gpu_img_png_decode, gpu_img_png_read
+ *   0.3  16-bit PNG read, 3-D [h, w, c] gaussian_filter/zoom, uniform_filter,
+ *        median_filter, shift, rotate, affine_transform */
 #define GPU_IMG_API_VERSION_MAJOR 0
-#define GPU_IMG_API_VERSION_MINOR 2
+#define GPU_IMG_API_VERSION_MINOR 3
 #define GPU_IMG_API_VERSION ((GPU_IMG_API_VERSION_MAJOR << 16) | GPU_IMG_API_VERSION_MINOR)
 
 long gpu_img_api_version(void);
@@ -101,10 +103,15 @@ void gpu_img_shutdown(void);
  * sets it. CI fails when narray's header gives it another value. */
 #define GPU_IMG_TAG_COMPLEX 1u
 
-/* The image of gaussian_filter, correlate, convolve or zoom: float32, not
- * complex, and of two dimensions (GPU_CORE_SHAPE when not). 0 or -1. A
- * binding calls it after it has checked the class of the argument. */
+/* The image of correlate or convolve: float32, not complex, and of two
+ * dimensions (GPU_CORE_SHAPE when not). 0 or -1. A binding calls it after
+ * it has checked the class of the argument. */
 long gpu_img_image_check(const gpu_core_buffer *image);
+
+/* The image of gaussian_filter, zoom, uniform_filter, median_filter, shift,
+ * rotate or affine_transform: float32, not complex, and of two ([h, w]) or
+ * three ([h, w, c]) dimensions (GPU_CORE_SHAPE when not). 0 or -1. */
+long gpu_img_image_nd_check(const gpu_core_buffer *image);
 
 /* ---- Colormaps ----
  *
@@ -177,16 +184,17 @@ int64_t gpu_img_png_encode(gpu_core_buffer *image, void *out, int64_t size);
  * (gpu_core_last_error_errno()) and the path as its message. */
 int64_t gpu_img_png_write(gpu_core_buffer *image, const char *path);
 
-/* Decode a PNG image from `size` bytes at `data` into a new uint8 buffer:
- * [height, width] for 8-bit grayscale (color type 0), [height, width, 3]
- * for 8-bit RGB (color type 2), or [height, width, 4] for 8-bit RGBA
- * (color type 6). Non-interlaced only. NULL on failure (GPU_CORE_ARGUMENT
- * for corrupt, truncated or unsupported PNG data, GPU_CORE_NO_MEMORY when
- * host memory cannot be allocated, or a device error). */
+/* Decode a PNG image from `size` bytes at `data` into a new buffer:
+ * uint8 for 8-bit PNGs or uint16 (host byte order) for 16-bit PNGs;
+ * [height, width] for grayscale (color type 0), [height, width, 3] for RGB
+ * (color type 2), or [height, width, 4] for RGBA (color type 6).
+ * Non-interlaced only. NULL on failure (GPU_CORE_ARGUMENT for corrupt,
+ * truncated or unsupported PNG data, GPU_CORE_NO_MEMORY when host memory
+ * cannot be allocated, or a device error). */
 gpu_core_buffer *gpu_img_png_decode(const void *data, int64_t size);
 
-/* Read and decode the PNG file at `path` into a new uint8 buffer, as
- * gpu_img_png_decode(). A failure opening or reading the file is
+/* Read and decode the PNG file at `path` into a new uint8 or uint16 buffer,
+ * as gpu_img_png_decode(). A failure opening or reading the file is
  * GPU_CORE_IO, with the errno of the call that failed
  * (gpu_core_last_error_errno()) and the path as its message. NULL on
  * failure. */
@@ -248,10 +256,51 @@ long gpu_img_zoom_check(const gpu_core_buffer *image);
 int64_t gpu_img_zoom_length(const gpu_core_buffer *image, long axis, double zoom);
 
 /* zoom(image) to `height` x `width` pixels (gpu_img_zoom_length() of each
- * axis), with `order`, a mode of zoom, `grid_mode` (0 or 1) and cval. NULL
- * on failure. */
+ * axis), with `order`, a mode of zoom, `grid_mode` (0 or 1) and cval. Works
+ * on 2-D [h, w] and 3-D [h, w, c] float32 images. NULL on failure. */
 gpu_core_buffer *gpu_img_zoom(gpu_core_buffer *image, int64_t height, int64_t width, long order,
                               long mode, long grid_mode, double cval);
+
+/* ---- uniform_filter, median_filter, shift, rotate, affine_transform ----
+ *
+ * Extended SciPy-compatible filters and geometric transforms in
+ * src/core/ndimage_ext.c. Each works on 2-D [h, w] and 3-D [h, w, c] float32
+ * images, records its dispatches without host readback, and returns a new
+ * buffer of the same dtype and rank (NULL on failure). */
+
+/* Maximum window element count (sy * sx) supported by median_filter. */
+#define GPU_IMG_MAX_MEDIAN_WINDOW 121L
+
+/* Check interpolation `order` (0 or 1 allowed; 2..5 and out-of-range raise
+ * GPU_CORE_ARGUMENT) for shift, rotate or affine_transform named `fn`. */
+long gpu_img_interp_order_check(const char *fn, int64_t order);
+
+/* Separable box mean filter with size [sy, sx] (each >= 1), filter `mode`
+ * (0..4), `cval`, and `origin` [oy, ox]. */
+gpu_core_buffer *gpu_img_uniform_filter(gpu_core_buffer *image, const int64_t *size, long mode,
+                                        double cval, const int64_t *origin);
+
+/* 2-D spatial median filter with window size [sy, sx] (sy * sx <= 121),
+ * matching scipy.ndimage.median_filter (sorted index n / 2). */
+gpu_core_buffer *gpu_img_median_filter(gpu_core_buffer *image, const int64_t *size, long mode,
+                                       double cval, const int64_t *origin);
+
+/* Shift by [dy, dx] with interpolation `order` (0 or 1), `mode` (0..6) and
+ * `cval`. */
+gpu_core_buffer *gpu_img_shift(gpu_core_buffer *image, const double *shift, long order, long mode,
+                               double cval);
+
+/* Rotate counterclockwise by `angle` degrees with optional `reshape` (0 or 1),
+ * interpolation `order` (0 or 1), `mode` (0..6) and `cval`. */
+gpu_core_buffer *gpu_img_rotate(gpu_core_buffer *image, double angle, long reshape, long order,
+                                long mode, double cval);
+
+/* Affine transform with 2x2 row-major `matrix`, 2-element `offset`, optional
+ * output dimensions (`out_h < 0` or `out_w < 0` uses input shape), `order`
+ * (0 or 1), `mode` (0..6) and `cval`. */
+gpu_core_buffer *gpu_img_affine_transform(gpu_core_buffer *image, const double *matrix,
+                                          const double *offset, int64_t out_h, int64_t out_w,
+                                          long order, long mode, double cval);
 
 /* =========================================================================
  * The plan

@@ -490,6 +490,39 @@ else
   end
   assert_true("25 repeated read_png calls succeed", gc_ok)
 
+  # ---- read_png: 16-bit grayscale, RGB and RGBA -> GPU::UInt16 ----
+  g16b = GPU::Image.read_png("#{HERE}/fixtures/gray16bit.png")
+  assert_true("read_png 16-bit gray returns GPU::UInt16", g16b.class == GPU::UInt16, g16b.class.to_s)
+  assert_equal("read_png 16-bit gray shape", [10, 12], g16b.shape)
+  g16b_a = g16b.to_a
+  assert_equal("read_png 16-bit gray endianness edge row",
+               [0x0000, 0x0001, 0x00FF, 0x0100, 0x1234, 0x7FFF, 0x8000, 0xABCD, 0xFE01, 0xFF00, 0xFFFE, 0xFFFF],
+               g16b_a[0])
+  assert_equal("read_png 16-bit gray sum matches Pillow", 4455162, g16b_a.flatten.reduce(0, :+))
+  g16b_exp = Array.new(10) do |y|
+    Array.new(12) { |x| y == 0 ? g16b_a[0][x] : (((y * 6553 + x * 4321) ^ (y * x * 997)) & 0xffff) }
+  end
+  assert_equal("read_png 16-bit gray all pixels (5 filters, multi-IDAT)", g16b_exp, g16b_a)
+
+  rgb16b = GPU::Image.read_png("#{HERE}/fixtures/rgb16bit.png")
+  assert_true("read_png 16-bit RGB returns GPU::UInt16", rgb16b.class == GPU::UInt16, rgb16b.class.to_s)
+  assert_equal("read_png 16-bit RGB shape", [10, 8, 3], rgb16b.shape)
+  rgb16b_a = rgb16b.to_a
+  assert_equal("read_png 16-bit RGB corner pixels",
+               [[0x0000, 0x00ff, 0xff00], [0x1234, 0x5678, 0x9abc], [0xffff, 0x8000, 0x0001]],
+               [rgb16b_a[0][0], rgb16b_a[0][1], rgb16b_a[9][7]])
+  assert_equal("read_png 16-bit RGB sum (bpp=6, 5 filters)", 6616405, rgb16b_a.flatten.reduce(0, :+))
+
+  rgba16b = GPU::Image.read_png("#{HERE}/fixtures/rgba16bit.png")
+  assert_true("read_png 16-bit RGBA returns GPU::UInt16", rgba16b.class == GPU::UInt16, rgba16b.class.to_s)
+  assert_equal("read_png 16-bit RGBA shape", [10, 8, 4], rgba16b.shape)
+  rgba16b_a = rgba16b.to_a
+  assert_equal("read_png 16-bit RGBA sum (bpp=8, 5 filters)", 11152943, rgba16b_a.flatten.reduce(0, :+))
+
+  # 16-bit PNG works with encode/cast GPU pipeline.
+  assert_equal("read_png 16-bit gray -> SFloat.cast -> gaussian_filter shape",
+               [10, 12], GPU::SFloat.cast(g16b).gaussian_filter(1.0).shape)
+
   # ---- read_png: errors ----
   io_err_class = Object.const_defined?(:SystemCallError) ? SystemCallError : RuntimeError
   assert_raise("read_png(nil) -> TypeError", TypeError) { GPU::Image.read_png(nil) }
@@ -524,7 +557,7 @@ else
     "zero width"                 => make_raw_png.call(0, 1, 0, valid_1x1_z),
     "zero height"                => make_raw_png.call(1, 0, 0, valid_1x1_z),
     "allocation bomb dimensions" => make_raw_png.call(100000, 100000, 6, valid_1x1_z),
-    "16-bit depth"               => make_raw_png.call(1, 1, 0, png_stored_zlib.call("\x00\x12\x34"), depth: 16),
+    "1-bit depth"                => make_raw_png.call(1, 1, 0, valid_1x1_z, depth: 1),
     "4-bit depth"                => make_raw_png.call(1, 1, 0, valid_1x1_z, depth: 4),
     "indexed color type 3"       => make_raw_png.call(1, 1, 3, valid_1x1_z, before: [["PLTE", "\x00\x00\x00"]]),
     "gray+alpha color type 4"    => make_raw_png.call(1, 1, 4, png_stored_zlib.call("\x00\x7f\xff")),
@@ -1170,7 +1203,8 @@ else
   assert_raise("zoom(uint8) -> TypeError", TypeError) { GPU::Image.zoom(u8, 2, order: 0) }
   assert_raise("correlate(Array) -> TypeError", TypeError) { GPU::Image.correlate([[1.0]], k33) }
   assert_raise("gaussian_filter(1-D) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.gaussian_filter(GPU::SFloat.new(5), 1) }
-  assert_raise("zoom(3-D) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.zoom(GPU::SFloat.new(2, 2, 2), 2, order: 0) }
+  assert_raise("zoom(4-D) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.zoom(GPU::SFloat.new(1, 2, 2, 2), 2, order: 0) }
+  assert_raise("gaussian_filter(4-D) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.gaussian_filter(GPU::SFloat.new(1, 2, 2, 2), 1) }
   assert_raise("gaussian_filter(complex) -> TypeError", TypeError) { GPU::Image.gaussian_filter(GPU::SFloat.new(4, 4).seq.fft2, 1) }
   assert_raise("sigma < 0 -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, -1) }
   assert_raise("sigma NaN -> ArgumentError", ArgumentError) { GPU::Image.gaussian_filter(small, 0.0 / 0.0) }
@@ -1231,6 +1265,171 @@ else
   assert_equal("and nothing is left in the batch", 0, GPU.pending)
   tall = nil
   frame = nil
+
+  # ---- extended filters, geometric transforms, and 3-D [h, w, c] against SciPy ----
+  def ext_make_arr(shape)
+    n = shape.reduce(1, :*)
+    vals = Array.new(n) { |i| ((i * 37 + 13) % 97) / 8.0 - 5.0 }
+    sfloat(shape, vals)
+  end
+
+  def ext_shape(s)
+    s.split("x").map { |d| d.to_i }
+  end
+
+  def ext_call(image, w)
+    case w[0]
+    when "uniform_filter"
+      GPU::Image.uniform_filter(image, ndimage_pair(w[1].to_i, w[2].to_i),
+                                mode: w[3].to_sym, cval: w[4].to_f,
+                                origin: ndimage_pair(w[5].to_i, w[6].to_i))
+    when "median_filter"
+      GPU::Image.median_filter(image, ndimage_pair(w[1].to_i, w[2].to_i),
+                               mode: w[3].to_sym, cval: w[4].to_f,
+                               origin: ndimage_pair(w[5].to_i, w[6].to_i))
+    when "shift"
+      GPU::Image.shift(image, ndimage_pair(w[1].to_f, w[2].to_f),
+                       order: w[3].to_i, mode: w[4].to_sym, cval: w[5].to_f)
+    when "rotate"
+      GPU::Image.rotate(image, w[1].to_f, reshape: w[2] == "1",
+                        order: w[3].to_i, mode: w[4].to_sym, cval: w[5].to_f)
+    when "affine_transform"
+      mat = [[w[1].to_f, w[2].to_f], [w[3].to_f, w[4].to_f]]
+      off = [w[5].to_f, w[6].to_f]
+      osh = (w[7].to_i < 0) ? nil : [w[7].to_i, w[8].to_i]
+      GPU::Image.affine_transform(image, mat, offset: off, output_shape: osh,
+                                  order: w[9].to_i, mode: w[10].to_sym, cval: w[11].to_f)
+    when "gaussian_filter"
+      radius = w[9, 2].map { |s| s == "-" ? nil : s.to_i }
+      GPU::Image.gaussian_filter(image, ndimage_pair(w[1].to_f, w[2].to_f),
+                                 order: ndimage_pair(w[3].to_i, w[4].to_i),
+                                 mode: ndimage_pair(w[5].to_sym, w[6].to_sym),
+                                 cval: w[7].to_f, truncate: w[8].to_f,
+                                 radius: ndimage_pair(radius[0], radius[1]))
+    when "zoom"
+      GPU::Image.zoom(image, ndimage_pair(w[1].to_f, w[2].to_f), order: w[3].to_i,
+                      mode: w[4].to_sym, cval: w[5].to_f, grid_mode: w[6] == "1")
+    else
+      raise "unknown ext op #{w[0]}"
+    end
+  end
+
+  ext_lines = read_file("#{HERE}/fixtures/ndimage_ext.txt").split("\n")
+  assert_equal("ndimage_ext.txt header", "ndimage-ext-fixtures 1", ext_lines[0])
+  ext_cases = 0
+  ext_lines.each_with_index do |line, n|
+    next unless line.start_with?("input ")
+    in_shape = ext_shape(line.split(" ")[1])
+    call = ext_lines[n + 1].split(" ")[1..-1]
+    expect = ext_lines[n + 2].split(" ")
+    exp_shape = ext_shape(expect[1])
+    tol = expect[2].to_f
+    want = expect[3..-1].map { |s| ndimage_float(s) }
+    label = "ext #{call.join(' ')} on #{in_shape.inspect}"
+    begin
+      got = ext_call(ext_make_arr(in_shape), call)
+      zero_sign = (call[0] == "zoom" && call[3] == "0")
+      ndimage_check(label, got, exp_shape, tol, want, zero_sign)
+    rescue => e
+      ng(label, "#{e.class}: #{e.message}")
+    end
+    ext_cases += 1
+  end
+  assert_true("#{ext_cases} extended SciPy cases", ext_cases > 0)
+
+  # ---- extended ops: deferred batch, 0 host readback, cache reuse ----
+  rgb_field = GPU::SFloat.new(24, 32, 3).seq
+  GPU::Image.uniform_filter(rgb_field, 3)
+  GPU::Image.median_filter(rgb_field, 3)
+  GPU::Image.shift(rgb_field, [1.5, -0.5])
+  GPU::Image.rotate(rgb_field, 30)
+  GPU::Image.affine_transform(rgb_field, [[0.9, 0.1], [-0.1, 0.9]], offset: [0.5, 0.5])
+  GPU::Image.gaussian_filter(rgb_field, 1.5)
+  GPU::Image.zoom(rgb_field, 0.5, order: 1)
+  GPU.sync
+
+  prof = GPU.profile { GPU::Image.uniform_filter(rgb_field, 3) }
+  assert_equal("uniform_filter 3-D: 2 dispatches, 0 uploads, only profile wait",
+               [["uniform_axis0", "uniform_axis1"], [:profile], 0],
+               [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  prof = GPU.profile { GPU::Image.uniform_filter(rgb_field, [1, 3]) }
+  assert_equal("uniform_filter [1, 3]: 1 dispatch", ["uniform_axis1"],
+               prof.dispatches.map { |d| d[:label] })
+  prof = GPU.profile { GPU::Image.uniform_filter(rgb_field, 1) }
+  assert_equal("uniform_filter 1: copy dispatch", ["uniform_copy"],
+               prof.dispatches.map { |d| d[:label] })
+  prof = GPU.profile { GPU::Image.median_filter(rgb_field, 3) }
+  assert_equal("median_filter 3-D: 1 dispatch, 0 uploads, only profile wait",
+               [["median_filter"], [:profile], 0],
+               [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  prof = GPU.profile { GPU::Image.shift(rgb_field, [1.5, -0.5]) }
+  assert_equal("shift 3-D: 1 dispatch, 0 uploads, only profile wait",
+               [["shift"], [:profile], 0],
+               [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  prof = GPU.profile { GPU::Image.rotate(rgb_field, 30) }
+  assert_equal("rotate 3-D: 1 dispatch, 0 uploads, only profile wait",
+               [["rotate"], [:profile], 0],
+               [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  prof = GPU.profile { GPU::Image.affine_transform(rgb_field, [[0.9, 0.1], [-0.1, 0.9]], offset: [0.5, 0.5]) }
+  assert_equal("affine_transform 3-D: 1 dispatch, 0 uploads, only profile wait",
+               [["affine_transform"], [:profile], 0],
+               [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  prof = GPU.profile { GPU::Image.gaussian_filter(rgb_field, 1.5) }
+  assert_equal("gaussian_filter 3-D: 2 dispatches, 0 uploads, only profile wait",
+               [["gaussian_axis0", "gaussian_axis1"], [:profile], 0],
+               [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  prof = GPU.profile { GPU::Image.zoom(rgb_field, 0.5, order: 1) }
+  assert_equal("zoom 3-D: 1 dispatch, 0 uploads, only profile wait",
+               [["zoom"], [:profile], 0],
+               [prof.dispatches.map { |d| d[:label] }, prof.waits.map { |w| w[:reason] }, prof.transfers.size])
+  GPU.sync
+
+  # Deferred batch chaining without host sync.
+  c_chain = rgb_field.uniform_filter(3).median_filter(3).shift([1.0, -1.0]).rotate(90, order: 0)
+  assert_true("chained extended ops stay pending in one batch", GPU.pending >= 5, "pending = #{GPU.pending}")
+  assert_equal("chained extended ops shape", [32, 24, 3], c_chain.shape)
+  GPU.sync
+
+  # ---- extended ops: SFloat instance methods & empty images ----
+  assert_equal("SFloat#uniform_filter", GPU::Image.uniform_filter(small, 3).to_a, small.uniform_filter(3).to_a)
+  assert_equal("SFloat#median_filter", GPU::Image.median_filter(small, 3).to_a, small.median_filter(3).to_a)
+  assert_equal("SFloat#shift", GPU::Image.shift(small, [1.0, -0.5]).to_a, small.shift([1.0, -0.5]).to_a)
+  assert_equal("SFloat#rotate", GPU::Image.rotate(small, 90, order: 0).to_a, small.rotate(90, order: 0).to_a)
+  assert_equal("SFloat#affine_transform",
+               GPU::Image.affine_transform(small, [[1, 0], [0, 1]], offset: [0.5, -0.5]).to_a,
+               small.affine_transform([[1, 0], [0, 1]], offset: [0.5, -0.5]).to_a)
+  assert_true("UInt8 does not respond to extended methods",
+              !u8.respond_to?(:uniform_filter) && !u8.respond_to?(:median_filter) &&
+              !u8.respond_to?(:shift) && !u8.respond_to?(:rotate) && !u8.respond_to?(:affine_transform))
+  assert_equal("empty [0, 4, 3] gaussian_filter", [0, 4, 3], GPU::SFloat.new(0, 4, 3).gaussian_filter(1.0).shape)
+  assert_equal("empty [0, 4, 3] zoom", [0, 2, 3], GPU::SFloat.new(0, 4, 3).zoom(0.5, order: 0).shape)
+  assert_equal("empty [0, 4, 3] uniform_filter", [0, 4, 3], GPU::SFloat.new(0, 4, 3).uniform_filter(3).shape)
+  assert_equal("empty [0, 4, 3] median_filter", [0, 4, 3], GPU::SFloat.new(0, 4, 3).median_filter(3).shape)
+  assert_equal("empty [0, 4, 3] shift", [0, 4, 3], GPU::SFloat.new(0, 4, 3).shift([1, 2]).shape)
+  assert_equal("empty [0, 4, 3] rotate", [0, 4, 3], GPU::SFloat.new(0, 4, 3).rotate(45).shape)
+
+  # ---- extended ops: error checks ----
+  assert_raise("uniform_filter(4-D) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.uniform_filter(GPU::SFloat.new(1, 2, 2, 2), 3) }
+  assert_raise("uniform_filter(size 0) -> ArgumentError", ArgumentError) { GPU::Image.uniform_filter(small, 0) }
+  assert_raise("uniform_filter(origin out of range) -> ArgumentError", ArgumentError) { GPU::Image.uniform_filter(small, 3, origin: 2) }
+  assert_raise("uniform_filter(uint8) -> TypeError", TypeError) { GPU::Image.uniform_filter(u8, 3) }
+  assert_raise("median_filter(12x11 = 132 > 121) -> ArgumentError", ArgumentError) { GPU::Image.median_filter(small, [12, 11]) }
+  assert_raise("median_filter(13x10 = 130 > 121) -> ArgumentError", ArgumentError) { GPU::Image.median_filter(small, [13, 10]) }
+  assert_raise("median_filter(size 0) -> ArgumentError", ArgumentError) { GPU::Image.median_filter(small, 0) }
+  assert_raise("median_filter(origin out of range) -> ArgumentError", ArgumentError) { GPU::Image.median_filter(small, 2, origin: 1) }
+  assert_raise("shift(order 2) -> ArgumentError", ArgumentError) { GPU::Image.shift(small, [1, 1], order: 2) }
+  assert_raise("shift(order 3) -> ArgumentError", ArgumentError) { GPU::Image.shift(small, [1, 1], order: 3) }
+  assert_raise("shift(order 6) -> ArgumentError", ArgumentError) { GPU::Image.shift(small, [1, 1], order: 6) }
+  assert_raise("shift(NaN) -> ArgumentError", ArgumentError) { GPU::Image.shift(small, [0.0 / 0.0, 0]) }
+  assert_raise("rotate(order 2) -> ArgumentError", ArgumentError) { GPU::Image.rotate(small, 45, order: 2) }
+  assert_raise("rotate(inf angle) -> ArgumentError", ArgumentError) { GPU::Image.rotate(small, 1.0 / 0.0) }
+  assert_raise("affine_transform(order 4) -> ArgumentError", ArgumentError) { GPU::Image.affine_transform(small, [[1, 0], [0, 1]], order: 4) }
+  assert_raise("affine_transform(bad matrix rows) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.affine_transform(small, [[1, 0]]) }
+  assert_raise("affine_transform(bad matrix cols) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.affine_transform(small, [[1, 0, 0], [0, 1, 0]]) }
+  assert_raise("affine_transform(non-array matrix) -> TypeError", TypeError) { GPU::Image.affine_transform(small, 1) }
+  assert_raise("affine_transform(output_shape len 3) -> ArgumentError", ArgumentError) { GPU::Image.affine_transform(small, [[1, 0], [0, 1]], output_shape: [2, 2, 1]) }
+  assert_raise("affine_transform(negative output_shape) -> ArgumentError", ArgumentError) { GPU::Image.affine_transform(small, [[1, 0], [0, 1]], output_shape: [-1, 2]) }
+  assert_raise("affine_transform(empty->non-empty) -> GPU::ShapeError", GPU::ShapeError) { GPU::Image.affine_transform(GPU::SFloat.new(0, 4), [[1, 0], [0, 1]], output_shape: [2, 2]) }
 
   # ---- summary ----
   puts

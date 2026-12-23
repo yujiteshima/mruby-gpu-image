@@ -33,6 +33,14 @@ long img_named_fail(const char *fn);
 /* Give the kept pipelines and buffers back (gpu_img_shutdown). */
 void img_colormap_release(void);
 void img_ndimage_release(void);
+void img_ndimage_ext_release(void);
 void img_png_release(void);    /* the host buffers of PNG (png.c) */
+
+/* 3-D [h, w, c] paths implemented in ndimage_ext.c. */
+gpu_core_buffer *img_gaussian_filter_3d(gpu_core_buffer *image, const double *sigma,
+                                        const int64_t *order_arg, const int64_t *mode_arg,
+                                        double cval, double truncate, const int64_t *radius_arg);
+gpu_core_buffer *img_zoom_3d(gpu_core_buffer *image, int64_t height, int64_t width, long order,
+                             long mode, long grid_mode, double cval);
 
 #endif

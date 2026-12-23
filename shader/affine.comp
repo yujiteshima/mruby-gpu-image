@@ -1,0 +1,114 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// affine: geometric transform (shift, rotate, affine_transform) for 2-D
+// [height, width] (channels = 1) and 3-D [height, width, channels] float32
+// images, matching scipy.ndimage's NI_GeometricTransform / NI_ZoomShift for
+// order 0 (nearest) and order 1 (bilinear) across all 7 boundary modes.
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const int ORDER = 1; // 0 or 1
+layout(constant_id = 1) const uint MODE = 4u; // 0..6 (ext_common.glsl)
+
+layout(set = 0, binding = 0) readonly  buffer Src    { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst    { float dst[]; };
+layout(set = 0, binding = 2) readonly  buffer Params {
+    float m00;
+    float m01;
+    float m10;
+    float m11;
+    float off0;
+    float off1;
+    int in_width;
+    int in_height;
+} params;
+
+layout(push_constant) uniform PushConstants {
+    int out_width;
+    int out_height;
+    int channels;
+    uint cval; // float32 bits
+} pc;
+
+#include "ext_common.glsl"
+
+float sample_tap(int iy, int ix, int len_y, int len_x, int ch, uint spline_mode, float cval) {
+    if (MODE == EXT_GRID_CONSTANT) {
+        if (iy < 0 || iy >= len_y || ix < 0 || ix >= len_x) return cval;
+        return src[(iy * len_x + ix) * pc.channels + ch];
+    }
+    int my = (iy < 0 || iy >= len_y) ? int(ext_map_coord(float(iy), len_y, spline_mode)) : iy;
+    int mx = (ix < 0 || ix >= len_x) ? int(ext_map_coord(float(ix), len_x, spline_mode)) : ix;
+    my = clamp(my, 0, len_y - 1);
+    mx = clamp(mx, 0, len_x - 1);
+    return src[(my * len_x + mx) * pc.channels + ch];
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_WorkGroupID.y);
+    int ch = int(gl_WorkGroupID.z);
+    if (ox >= pc.out_width || oy >= pc.out_height || ch >= pc.channels) return;
+
+    int in_h = params.in_height;
+    int in_w = params.in_width;
+    float cval = uintBitsToFloat(pc.cval);
+    int out_idx = (oy * pc.out_width + ox) * pc.channels + ch;
+
+    float fy = float(oy);
+    float fx = float(ox);
+    float cy = params.m00 * fy + params.m01 * fx + params.off0;
+    float cx = params.m10 * fy + params.m11 * fx + params.off1;
+
+    if (isnan(cy) || isnan(cx) || isinf(cy) || isinf(cx)) {
+        dst[out_idx] = cval;
+        return;
+    }
+
+    // SciPy's mode='constant' returns cval immediately whenever the input
+    // coordinate falls outside [0, len - 1], without interpolating.
+    if (MODE == EXT_CONSTANT) {
+        if (cy < 0.0 || cy > float(in_h - 1) || cx < 0.0 || cx > float(in_w - 1)) {
+            dst[out_idx] = cval;
+            return;
+        }
+    }
+
+    if (MODE != EXT_GRID_CONSTANT && MODE != EXT_NEAREST && MODE != EXT_CONSTANT) {
+        cy = ext_map_coord(cy, in_h, MODE);
+        cx = ext_map_coord(cx, in_w, MODE);
+    }
+
+    // SciPy's _get_spline_boundary_mode maps CONSTANT and WRAP to MIRROR.
+    uint spline_mode = (MODE == EXT_CONSTANT || MODE == EXT_WRAP) ? EXT_MIRROR : MODE;
+
+    float res;
+    if (ORDER == 0) {
+        int iy = int(floor(cy + 0.5));
+        int ix = int(floor(cx + 0.5));
+        float v = sample_tap(iy, ix, in_h, in_w, ch, spline_mode, cval);
+        res = floatBitsToUint(v) == 0x80000000u ? 0.0 : v;
+    } else {
+        int iy0 = int(floor(cy));
+        int ix0 = int(floor(cx));
+        float dy = cy - float(iy0);
+        float dx = cx - float(ix0);
+        float wy0 = 1.0 - dy;
+        float wy1 = 1.0 - wy0;
+        float wx0 = 1.0 - dx;
+        float wx1 = 1.0 - wx0;
+
+        float v00 = sample_tap(iy0,     ix0,     in_h, in_w, ch, spline_mode, cval);
+        float v01 = sample_tap(iy0,     ix0 + 1, in_h, in_w, ch, spline_mode, cval);
+        float v10 = sample_tap(iy0 + 1, ix0,     in_h, in_w, ch, spline_mode, cval);
+        float v11 = sample_tap(iy0 + 1, ix0 + 1, in_h, in_w, ch, spline_mode, cval);
+
+        res = v00 * wy0 * wx0;
+        res += v01 * wy0 * wx1;
+        res += v10 * wy1 * wx0;
+        res += v11 * wy1 * wx1;
+    }
+
+    dst[out_idx] = res;
+}

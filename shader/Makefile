@@ -21,5 +21,6 @@ all: $(patsubst %.comp,../src/core/shader/%_spv.h,$(wildcard *.comp))
 
 ../src/core/shader/limits_table_spv.h: thresholds.glsl
 ../src/core/shader/filter_y_spv.h ../src/core/shader/filter_x_spv.h: filter_common.glsl
+../src/core/shader/filter_c_spv.h ../src/core/shader/uniform_filter_spv.h ../src/core/shader/median_filter_spv.h ../src/core/shader/affine_spv.h: ext_common.glsl
 
 .PHONY: all
