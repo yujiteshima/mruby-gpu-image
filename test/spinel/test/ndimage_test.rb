@@ -198,7 +198,7 @@ show "gaussian_filter 3-D shape", GPU::Image.gaussian_filter(rgb, 1.0).shape
 show "zoom 3-D shape", GPU::Image.zoom(rgb, [2, 1], order: 0).shape
 m1 = same(img.uniform_filter(3), GPU::Image.uniform_filter(img, 3))
 m2 = same(img.median_filter(3), GPU::Image.median_filter(img, 3))
-m3 = same(img.shift(1), GPU::Image.shift(img, 1))
+m3 = same(img.shift([1, 0], order: 1), GPU::Image.shift(img, [1, 0]))
 m4 = same(img.rotate(90, order: 0), GPU::Image.rotate(img, 90, order: 0))
 mat = [[1, 0], [0, 1]]
 off = [0.5, -0.5]
