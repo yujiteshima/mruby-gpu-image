@@ -385,7 +385,7 @@ What stays in the binding is what needs Ruby: a Symbol or a String for a name, I
 - On the Raspberry Pi 5, a kernel of more than one row and one column is slow in two cases, because its unrolled code does not fit in 4 threads and V3D's compiler rolls the loops up again. With a `GPU::SFloat` kernel the shader tests each weight as it runs, and `convolve(frame, 5x5)` takes 69 ms with one, against 10 ms with an Array; the host could make the mask from the kernel only by reading it back, which would end the batch. In mode `constant` each tap is tested against the edge, and `correlate` 3 × 3 takes 23.7 ms and `convolve` 5 × 5 69 ms. Splitting such a kernel into rows, each a pass of one row, may fit.
 - `zoom` with `order: 1` runs 2 threads on V3D (51 temporaries), and a kernel larger than the image, which loops with the general fold, also 2.
 - The loop over a kernel of more than one row and one column (more than 64 weights, or larger than the image) divides each tap's index to find its row and column.
-- Draft PR [#16](https://github.com/yujiteshima/mruby-gpu-image/pull/16) addresses those three V3D shader cases (not part of 0.1.0; Raspberry Pi 5 benchmarking is still pending).
+- Draft PR [#16](https://github.com/yujiteshima/mruby-gpu-image/pull/16) addresses those three V3D shader cases (not part of 0.2.0; Raspberry Pi 5 benchmarking is still pending).
 - The core holds process-wide state and is single-threaded: it is not for use from several threads at once.
 
 ## Requirements

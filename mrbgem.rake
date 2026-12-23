@@ -1,7 +1,7 @@
 MRuby::Gem::Specification.new('mruby-gpu-image') do |spec|
   spec.license = 'MIT'
   spec.authors = 'Yuji Teshima'
-  spec.version = '0.1.0'
+  spec.version = '0.2.0'
   spec.summary = 'Image processing for mruby on the GPU: filters, zoom, colormaps and PNG output'
 
   # Neither gem is on mgem-list yet, so they come from GitHub unless the build

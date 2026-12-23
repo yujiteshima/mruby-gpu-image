@@ -1,6 +1,6 @@
 # Draft `mruby/mgem-list` entry
 
-This document holds the draft `.gem` file and submission steps for registering `mruby-gpu-image` in [`mruby/mgem-list`](https://github.com/mruby/mgem-list) after `0.1.0` merges and `v0.1.0` is tagged.
+This document holds the draft `.gem` file and submission steps for registering `mruby-gpu-image` in [`mruby/mgem-list`](https://github.com/mruby/mgem-list) (updated for `0.2.0` / tag `v0.2.0`).
 
 It is kept as documentation here rather than as a top-level `.gem` file so it does not clutter `spin pack` copies or the repository root.
 
@@ -28,12 +28,12 @@ Notes:
 
 ## Submission steps (after merging this release PR)
 
-1. Tag and push `v0.1.0` on `main` (and optionally publish a GitHub Release from `CHANGELOG.md`):
+1. Tag and push `v0.2.0` on `main` (and optionally publish a GitHub Release from `CHANGELOG.md`):
 
    ```sh
    git fetch origin
-   git tag -a v0.1.0 origin/main -m "mruby-gpu-image 0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.2.0 origin/main -m "mruby-gpu-image 0.2.0"
+   git push origin v0.2.0
    ```
 
 2. Fork/clone `mruby/mgem-list`, create a branch, and add `mruby-gpu-image.gem` at the repository root with the YAML above.
