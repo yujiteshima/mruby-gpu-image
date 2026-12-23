@@ -4,9 +4,73 @@ All notable changes to `mruby-gpu-image` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.2.0] - 2026-12-24
 
-First release of `mruby-gpu-image` (version `0.1.0` in `mrbgem.rake` and `spin.toml`; tag `v0.1.0` will be created after this release PR merges).
+Minor feature release adding pure-C 8-bit and 16-bit PNG reading,
+`uniform_filter`, `median_filter`, geometric transforms (`shift`, `rotate`,
+`affine_transform`), and 3-D `[h, w, c]` color image support across filters
+and transforms (core, mruby, and Spinel).
+
+### Added
+
+- **Pure-C PNG reader (`GPU::Image.read_png`)**
+  ([#20](https://github.com/yujiteshima/mruby-gpu-image/pull/20), `a021f35`):
+  - Self-contained RFC 1950/1951 PNG decoder in `src/core/png_read.c` with zero
+    zlib or libpng dependency (stored, fixed Huffman, and dynamic Huffman
+    DEFLATE inflate with canonical fallback; Adler-32 and per-chunk CRC-32
+    verification; consecutive multi-IDAT concatenation, ancillary chunk
+    skipping, optional `PLTE` validation, and all five scanline filters).
+  - Decodes non-interlaced 8-bit grayscale (`[H, W]`), RGB (`[H, W, 3]`), and
+    RGBA (`[H, W, 4]`) PNGs into `GPU::UInt8` with overflow/allocation-bomb
+    guards and device `max_storage_buffer_size` validation (`GPU_IMG_API_VERSION`
+    `0.2`, mruby and Spinel).
+- **Additional filters, geometric transforms, 3-D `[h, w, c]` support, and 16-bit PNG reading**
+  ([#21](https://github.com/yujiteshima/mruby-gpu-image/pull/21), `918f91b`):
+  - `GPU::Image.uniform_filter` / `GPU::SFloat#uniform_filter` (separable 1-D
+    box mean) and `GPU::Image.median_filter` / `GPU::SFloat#median_filter`
+    (2-D spatial median with `sy * sx <= 121`, returning sorted index `n / 2`
+    to match SciPy).
+  - `GPU::Image.shift`, `GPU::Image.rotate`, and `GPU::Image.affine_transform`
+    (plus corresponding `GPU::SFloat` methods) supporting `order: 0` (nearest)
+    and `order: 1` (bilinear) across all 7 SciPy boundary modes.
+  - 3-D color `[h, w, c]` GPU support across `gaussian_filter`, `zoom`, and
+    all five new operations without host round-trips (keeping 2-D `[h, w]`
+    paths unchanged).
+  - 16-bit non-interlaced grayscale (`[h, w]`), RGB (`[h, w, 3]`), and RGBA
+    (`[h, w, 4]`) PNG decoding into `GPU::UInt16` in `GPU::Image.read_png`
+    (core, mruby, and Spinel; `GPU_IMG_API_VERSION` `0.3`).
+
+### Changed
+
+- **Package version bumped to `0.2.0`** in `mrbgem.rake`, `spin.toml`, and
+  `test/spinel/spin.toml` (core API `GPU_IMG_API_VERSION` is `0.3`).
+
+### Known limitations in 0.2.0
+
+- `GPU::SFloat` inputs only for `colormap` (2-D), `correlate` / `convolve`
+  (2-D), and filters/transforms (`[h, w]` or `[h, w, c]`); `GPU::UInt8` 8-bit
+  grayscale and RGB only for PNG output.
+- `read_png` supports non-interlaced 8-bit and 16-bit grayscale, RGB, and RGBA
+  PNGs only (indexed, gray+alpha, interlaced, and other bit depths raise
+  `ArgumentError`).
+- `zoom`, `shift`, `rotate`, and `affine_transform` support `order: 0` and
+  `order: 1` only (orders 2–5 raise `ArgumentError`); `affine.comp` evaluates
+  coordinates in float32.
+- `median_filter` is capped at `sy * sx <= 121`.
+- `write_png` overwrites the target file before truncating, so a failed write
+  or concurrent reader can observe a corrupted file.
+- Single-threaded process-wide core state (not safe for concurrent use from
+  multiple threads).
+- Storage buffer size limit (`gpu_core_max_storage_buffer_size()`) is checked
+  on `read_png`, not yet on all other GPU dispatches.
+- Pending V3D filter/zoom improvements for slow 2-D `GPU::SFloat` kernels, mode
+  `constant` kernels, and `zoom` `order: 1` occupancy remain in open draft PR
+  [#16](https://github.com/yujiteshima/mruby-gpu-image/pull/16) (Raspberry Pi 5
+  benchmarking pending) and are not part of `0.2.0`.
+
+## [0.1.0] - 2026-12-20
+
+First release of `mruby-gpu-image` (version `0.1.0` in `mrbgem.rake` and `spin.toml`; tagged `v0.1.0`).
 
 ### Added
 
