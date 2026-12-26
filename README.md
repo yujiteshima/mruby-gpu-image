@@ -392,7 +392,7 @@ What stays in the binding is what needs Ruby: a Symbol or a String for a name, I
 
 - A Vulkan 1.1+ loader and a compute-capable device, as for [mruby-gpu-runtime](https://github.com/yujiteshima/mruby-gpu-runtime).
 - mruby 3.4 or 4.0.
-- mruby-gpu-runtime and mruby-gpu-narray. The build fetches them from GitHub unless `build_config.rb` already lists them.
+- mruby-gpu-runtime and mruby-gpu-narray. The build resolves them from mgem-list unless `build_config.rb` already lists them.
 
 Building needs no shader compiler: the shaders' SPIR-V is committed as headers. `glslangValidator` is needed only to change a shader.
 
@@ -465,7 +465,7 @@ It prints the number of pairs it compared and exits with 1 if a table differs. C
 
 Not yet verified on NVIDIA Jetson or GTX 1080 Ti.
 
-Changes are recorded in [CHANGELOG.md](CHANGELOG.md), and the draft `mruby/mgem-list` entry and release steps are in [docs/mgem-list.md](docs/mgem-list.md).
+Changes are recorded in [CHANGELOG.md](CHANGELOG.md), and the `mruby/mgem-list` entry and notes are in [docs/mgem-list.md](docs/mgem-list.md).
 
 Progress is tracked in the [GitHub Project](https://github.com/users/yujiteshima/projects/3).
 

@@ -4,18 +4,16 @@ MRuby::Gem::Specification.new('mruby-gpu-image') do |spec|
   spec.version = '0.2.0'
   spec.summary = 'Image processing for mruby on the GPU: filters, zoom, colormaps and PNG output'
 
-  # Neither gem is on mgem-list yet, so they come from GitHub unless the build
-  # configuration already lists them (for example from a local path). Name the
-  # branch: mruby clones "master" when none is given, and these repositories
-  # have only "main".
+  # Both gems are resolved from mgem-list unless the build configuration
+  # already lists them (for example from a local path).
   #
   # mruby-gpu-runtime is the Vulkan core: this gem's core calls the runtime's
   # core (gpu_core.h), and its binding the runtime's C API (gpu_runtime.h).
   # mruby-gpu-narray has the array classes: GPU::Image takes GPU::SFloat and
   # GPU::UInt8 arrays and returns GPU::SFloat and GPU::UInt8, and
   # mrblib/image.rb adds methods to those two classes.
-  spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
-  spec.add_dependency 'mruby-gpu-narray', github: 'yujiteshima/mruby-gpu-narray', branch: 'main'
+  spec.add_dependency 'mruby-gpu-runtime'
+  spec.add_dependency 'mruby-gpu-narray'
 
   # The core: plain C in src/core/, with no mruby header (mruby-gpu-runtime's
   # docs/spinel.md), under the binding for mruby in src/. mruby compiles only
